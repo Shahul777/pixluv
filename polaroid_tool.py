@@ -359,11 +359,46 @@ def _run_polaroid(ship_folder_path: str, task_id: str):
         _emit(q, stage="prepare", pct=8,
               detail=f"Output folder: {output_dir.name}", done=False)
 
+
+        _emit(q, stage="prepare", pct=9,
+      detail="Counting PDFs to review...", done=False)
+
+        total_preview_pdfs = 0
+        scanned_images: dict[str, list[str]] = {}
+
+        for pre_dir in order_dirs:
+            pre_name = pre_dir.name
+            if pre_name.lower().rstrip().endswith("sticker"):
+                continue
+            if _pdf_already_exists(output_dir, _extract_order_id(pre_name),
+                           pre_name, _is_special(pre_name)):
+                continue
+            try:
+                pre_imgs = _collect_images(pre_dir)
+            except Exception:
+                pre_imgs = []
+            if not pre_imgs:
+                continue
+            scanned_images[str(pre_dir)] = pre_imgs
+            total_preview_pdfs += math.ceil(
+                len(pre_imgs) / _UPS[_detect_variant(pre_name)])
+
+        _emit(q, stage="prepare", pct=10,
+      detail=f"{total_preview_pdfs} PDF"
+             f"{'' if total_preview_pdfs == 1 else 's'} to review.",
+      done=False)
+
+# --- Stage: process orders ----------------------------------------
+
+        
+
         # --- Stage: process orders -------------------------------
         total_orders = len(order_dirs)
         processed_count = 0
         skipped_count = 0
         pdf_count = 0
+
+        preview_pdf_no =0
         results: list[dict] = []
         _pdf_futures: list =[]
 
@@ -392,7 +427,9 @@ def _run_polaroid(ship_folder_path: str, task_id: str):
                 continue
 
             # Collect images
-            images = _collect_images(order_dir)
+            # images = _collect_images(order_dir)
+
+            images = scanned_images.get(str(order_dir))
             if not images:
                 skipped_count += 1
                 pct = 10 + int((oi + 1) / total_orders * 85)
@@ -428,6 +465,9 @@ def _run_polaroid(ship_folder_path: str, task_id: str):
 
                 pdf_out = str(output_dir / pdf_filename)
                 # --- Preview step: prepare images and wait for user ---
+
+              
+                preview_pdf_no += 1
                 preview_items = prepare_preview(batch, layout)
                 preview_dir = tempfile.mkdtemp(prefix="basa_preview_")
                 preview_urls = []
@@ -483,6 +523,8 @@ def _run_polaroid(ship_folder_path: str, task_id: str):
                         "frame_w_px": layout["frame_w_px"],
                         "frame_h_px": layout["frame_h_px"],
                         "num_images": len(batch),
+                        "preview_pdf_seq": preview_pdf_no,
+                        "preview_pdf_total": total_preview_pdfs,
                     })
 
         # Wait for user confirmation (no timeout - user takes as long as needed)
