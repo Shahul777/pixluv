@@ -18,6 +18,8 @@ from natsort import natsorted
 from flask import Blueprint, Response, jsonify, request , send_file
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from db import get_setting, set_setting, log_activity
+from flipkart_orders import REPORT_FILENAME as FLIPKART_REPORT_FILENAME
+from flipkart_orders import read_report_entries as read_flipkart_report
 import uuid
 
 # --- Import image-placement engine from imageplacer.py ---
@@ -1604,7 +1606,62 @@ def _gallery_resolve(scan_id: str, fid: str) -> Path | None:
         return None
     return p
 
+def _norm_name(value: str) -> str:
+    """Lower-case and strip every non-alphanumeric char, for buyer-name matching."""
+    return re.sub(r"[^a-z0-9]", "", (value or "").lower())
 
+
+def _flipkart_report_index(root: Path) -> dict:
+    """Build {4-digit-order-code: [report entries]} from FlipkartReport.txt.
+
+    Looks for the report inside the scanned folder first, then in its parent,
+    so a ship-date subfolder of the Flipkart base folder still resolves.
+    Returns an empty dict when no report is present.
+    """
+    entries = []
+    for folder in (root, root.parent):
+        try:
+            if (folder / FLIPKART_REPORT_FILENAME).is_file():
+                entries = read_flipkart_report(folder)
+                break
+        except OSError:
+            continue
+
+    index: dict[str, list] = {}
+    for e in entries:
+        digits = (e.get("digits") or "").strip()
+        if digits:
+            index.setdefault(digits, []).append(e)
+    return index
+
+
+def _flipkart_match(index: dict, folder_name: str) -> dict | None:
+    """Find the report row for an order folder via its 4-digit order code.
+
+    When several orders share the same 4 digits, the buyer name in the folder
+    name decides; if it matches none of them the row is treated as ambiguous
+    and nothing is returned.
+    """
+    if not index:
+        return None
+    digits = _extract_order_id(folder_name)
+    if not digits:
+        return None
+    candidates = index.get(digits) or []
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+
+    folder_buyer = _norm_name(_extract_name_part(folder_name) or "")
+    if folder_buyer:
+        for c in candidates:
+            report_buyer = _norm_name(c.get("buyer_name"))
+            if report_buyer and (report_buyer == folder_buyer
+                                 or report_buyer.startswith(folder_buyer)
+                                 or folder_buyer.startswith(report_buyer)):
+                return c
+    return None
 def _gallery_preview(src: Path, max_px: int) -> str | None:
     """Return a cached downscaled JPEG for `src`, generating it on first use."""
     try:
@@ -1643,6 +1700,7 @@ def gallery_scan():
     scan_id = uuid.uuid4().hex
     files: dict[str, str] = {}
     orders: list[dict] = []
+    report_index = _flipkart_report_index(root)
 
     try:
         order_dirs = [d for d in sorted(root.iterdir(), key=lambda x: x.name.lower())
@@ -1667,10 +1725,14 @@ def gallery_scan():
             except OSError:
                 size = 0
             entries.append({"id": fid, "name": f.name, "size": size})
+        entry = _flipkart_match(report_index, d.name)
         orders.append({
             "folder": d.name,
             "order_id": _extract_order_id(d.name) or "",
             "count": len(entries),
+            "buyer_name": (entry or {}).get("buyer_name", ""),
+            "quantity": (entry or {}).get("quantity", ""),
+            "product": (entry or {}).get("product", ""),
             "files": entries,
         })
 
@@ -1686,6 +1748,7 @@ def gallery_scan():
         "orders": orders,
         "total_orders": len(orders),
         "total_photos": len(files),
+        "has_flipkart_report" : bool(report_index),
     })
 
 

@@ -13,7 +13,14 @@ flipkart_bp = Blueprint("flipkart_orders", __name__)
 
 SETTING_BASE_FOLDER = "flipkart_orders_base_folder"
 REPORT_FILENAME = "FlipkartReport.txt"
+# Number of leading words kept from the CSV "Product" column
+PRODUCT_WORD_COUNT = 3
 
+# Accepted header names for the product/title column (lower-cased)
+_PRODUCT_COLUMNS = ("product", "product title", "product name",
+                   "product description", "title", "item")
+
+_REPORT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 def _sanitize_name(name: str) -> str:
     """Clean buyer name for folder naming: strip, replace spaces with _, remove invalid chars."""
@@ -32,39 +39,99 @@ def _extract_order_digits(order_id: str) -> str:
         return clean[4:8]
     return clean[:4] if len(clean) >= 4 else clean
 
+def _first_words(text: str, count: int = PRODUCT_WORD_COUNT) -> str:
+    """Return the first `count` words of a product title.
+
+    '36 Customised Mini Photo Print' -> '36 Customised Mini'
+    """
+    words = [w for w in re.sub(r"\s+", " ", (text or "").strip()).split(" ") if w]
+    # '|' is the report field separator, keep it out of the value
+    return " ".join(words[:count]).replace("|", "/")
+
+
+def _find_product_column(fieldnames) -> str | None:
+    """Locate the product/title column in the CSV header, case-insensitively."""
+    lookup = {}
+    for key in fieldnames or []:
+        if key:
+            lookup.setdefault(key.strip().lower(), key)
+    for cand in _PRODUCT_COLUMNS:
+        if cand in lookup:
+            return lookup[cand]
+    for low, original in lookup.items():
+        if "product" in low:
+            return original
+    return None
+
+
+def read_report_entries(base_folder) -> list:
+    """Parse FlipkartReport.txt into structured entries.
+
+    Handles both the legacy 4-field layout
+       OrderID | BuyerName | Quantity | ProcessedDate
+    and the current 5-field layout
+       OrderID | BuyerName | Quantity | Product | ProcessedDate
+    """
+    report_path = Path(base_folder) / REPORT_FILENAME
+    if not report_path.is_file():
+        return []
+
+    entries = []
+    try:
+        lines = report_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 3 or not parts[0]:
+            continue
+
+        order_id, buyer_name, quantity = parts[0], parts[1], parts[2]
+        rest = parts[3:]
+        date = ""
+        product = ""
+        if rest and _REPORT_DATE_RE.match(rest[-1]):
+            date = rest[-1]
+            rest = rest[:-1]
+        if rest:
+            product = rest[0]
+
+        entries.append({
+            "order_id": order_id,
+            "buyer_name": buyer_name,
+            "quantity": quantity,
+            "product": product,
+            "date": date,
+            "digits": _extract_order_digits(order_id),
+            "folder_key": f"{_sanitize_name(buyer_name)}-{_extract_order_digits(order_id)}",
+        })
+    return entries
+
 
 def _parse_report(base_folder: Path) -> set:
-    """Parse FlipkartReport.txt and return set of already processed order IDs."""
-    report_path = base_folder / REPORT_FILENAME
-    if not report_path.exists():
-        return set()
-        
-    processed = set()
-    try:
-        for line in report_path.read_text(encoding="utf-8").splitlines():
-            # Lines formatted as: "OrderID | BuyerName | Qty"
-            parts = line.split("|")
-            if len(parts) >= 1:
-                oid = parts[0].strip()
-                if oid.startswith("OD"):
-                    processed.add(oid)
-    except Exception:
-        pass
-    return processed
+    """Return the set of order IDs already recorded in FlipkartReport.txt."""
+    return {e["order_id"] for e in read_report_entries(base_folder)
+            if e["order_id"].upper().startswith("OD")}
 
 
 def _append_report(base_folder: Path, entries: list):
     """Append processed order entries to FlipkartReport.txt."""
     report_path = base_folder / REPORT_FILENAME
+    is_new = not report_path.exists() or report_path.stat().st_size == 0
     with open(report_path, "a", encoding="utf-8") as f:
-        if report_path.stat().st_size == 0 or not report_path.exists():
-            f.write(f"# Flipkart Order Report\n")
-            f.write(f"# Format: OrderID | BuyerName | Quantity | ProcessedDate\n")
+        if is_new:
+            f.write("# Flipkart Order Report\n")
+            f.write("# Format: OrderID | BuyerName | Quantity | Product | ProcessedDate\n")
             f.write(f"# {'='*60}\n")
         for entry in entries:
-            f.write(f"{entry['order_id']} | {entry['buyer_name']} | {entry['quantity']} | {entry['date']}\n")
+            f.write(f"{entry['order_id']} | {entry['buyer_name']} | {entry['quantity']} | "
+                    f"{entry['product']} | {entry['date']}\n")
 
-
+# --- Routes
 # --- Routes -----------------------------------------------------------
 
 @flipkart_bp.route("/flipkart-orders/base-folder", methods=["GET"])
@@ -97,12 +164,12 @@ def process_csv():
     base_folder = Path(base_folder_str)
     if not base_folder.is_dir():
         return jsonify({"error": f"Base folder does not exist: {base_folder_str}"}), 400
-        
+
     # Get uploaded CSV
     f = request.files.get("csv")
     if not f or f.filename == "":
         return jsonify({"error": "No CSV file uploaded."}), 400
-        
+
     # Parse CSV
     try:
         content = f.read().decode("utf-8-sig")
@@ -110,81 +177,87 @@ def process_csv():
         rows = list(reader)
     except Exception as e:
         return jsonify({"error": f"Failed to parse CSV: {e}"}), 400
-        
+
     if not rows:
         return jsonify({"error": "CSV is empty."}), 400
-        
+
     # Check required columns
     required = {"Order Id", "Buyer name", "Quantity"}
     if not required.issubset(set(rows[0].keys())):
         missing = required - set(rows[0].keys())
         return jsonify({"error": f"CSV missing columns: {', '.join(missing)}"}), 400
-        
+
     # Load already processed orders
     processed_ids = _parse_report(base_folder)
-    
+    product_col = _find_product_column(rows[0].keys())
+
     # Process each order
     results = []
     created = 0
     skipped = 0
-    
+
     for row in rows:
         order_id = row["Order Id"].strip().strip('"')
         buyer_name = row["Buyer name"].strip()
         quantity = row["Quantity"].strip()
-        
+        product = _first_words(row.get(product_col, "")) if product_col else ""
+
         # Skip if already processed
         if order_id in processed_ids:
             results.append({
                 "order_id": order_id,
                 "buyer_name": buyer_name,
+                "quantity": quantity,
+                "product": product,
                 "status": "skipped",
                 "folder": ""
             })
             skipped += 1
             continue
-            
+
         # Build folder name
         digits = _extract_order_digits(order_id)
         safe_name = _sanitize_name(buyer_name)
         folder_name = f"{safe_name}-{digits}"
-        
+
         # Create folder
         folder_path = base_folder / folder_name
         try:
             folder_path.mkdir(parents=True, exist_ok=True)
             created += 1
-            results.append({
-                "order_id": order_id,
-                "buyer_name": buyer_name,
-                "status": "created",
-                "folder": folder_name
-            })
+            status = "created"
         except Exception as e:
-            results.append({
-                "order_id": order_id,
-                "buyer_name": buyer_name,
-                "status": f"error: {e}",
-                "folder": folder_name
-            })
-            
+            status = f"error: {e}"
+
+        results.append({
+            "order_id": order_id,
+            "buyer_name": buyer_name,
+            "quantity": quantity,
+            "product": product,
+            "status": status,
+            "folder": folder_name
+        })
+
     # Update report with newly processed orders
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
     new_entries = [
         {
             "order_id": r["order_id"],
             "buyer_name": r["buyer_name"],
-            "quantity": rows[i]["Quantity"].strip(),
-            "date": datetime.now().strftime("%Y-%m-%d %H:%M")
+            "quantity": r["quantity"],
+            "product": r["product"],
+            "date": now
         }
-        for i, r in enumerate(results) if r["status"] == "created"
+        for r in results if r["status"] == "created"
     ]
     if new_entries:
         _append_report(base_folder, new_entries)
-        
+
     return jsonify({
         "ok": True,
         "total": len(rows),
         "created": created,
         "skipped": skipped,
+        "product_column": product_col or "",
         "results": results
     })
