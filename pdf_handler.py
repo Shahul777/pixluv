@@ -12,7 +12,8 @@ VARIANT_ORDER = {"4x3": 0, "3x2": 1, "3x3": 2, "4x6": 3, "magnet": 4}
 VARIANT_RE = re.compile(r"(3x2|3x3|4x6|magnet)", re.IGNORECASE)
 PREFIX_RE = re.compile(r"^\d{2,}_")
 COMBINED_RE = re.compile(r"combined", re.IGNORECASE)
-
+# Characters Windows does not allow in file names (plus control chars)
+_INVALID_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 def _detect_variant(filename: str) -> str:
     m = VARIANT_RE.search(filename)
@@ -32,6 +33,8 @@ def split_combined_pdf(combined_pdf_path: str) -> dict:
         folder = input_path
     elif input_path.is_file():
         folder = input_path.parent
+        if folder.name.lower() != "label":
+            folder = folder.parent
     else:
         return {"error": f"Path not found: {combined_pdf_path}"}
 
@@ -132,41 +135,76 @@ def split_combined_pdf(combined_pdf_path: str) -> dict:
         "total_pages": total_pages,
     }
 
-def split_pdf_half(pdf_path: str) -> dict:
-    """Split a PDF into two halves. Removes the original after splitting."""
+def _clean_prefix(prefix: str) -> str:
+    """Make user text safe as a file-name prefix: ' flip/kart- ' -> 'flipkart'."""
+    prefix = _INVALID_NAME_RE.sub("", prefix or "")
+    return re.sub(r"\s+", " ", prefix).strip(" .-_")
+
+
+def split_pdf_parts(pdf_path: str, parts: int = 2, prefix: str = "") -> dict:
+    """Split a PDF into `parts` consecutive page ranges. Removes the original after splitting.
+
+    Pages are shared out as evenly as possible; when they don't divide evenly
+    the first parts get one extra page each (31 pages / 3 -> 11, 10, 10).
+    Files are named "<prefix>-split-<pages>-part<N>.pdf", or
+    "split-<pages>-part<N>.pdf" when no prefix is given.
+    """
     path = Path(pdf_path)
     if not path.exists():
         return {"error": f"File not found: {pdf_path}"}
     if path.suffix.lower() != ".pdf":
         return {"error": "Not a PDF file."}
 
-    doc = fitz.open(str(path))
-    total = len(doc)
-    if total < 2:
-        doc.close()
-        return {"error": "PDF must have at least 2 pages to split."}
-
-    # First half gets the extra page if odd
-    half1 = (total + 1) // 2
-    half2 = total - half1
+    if parts < 2:
+        return {"error": "Number of parts must be at least 2."}
 
     folder = path.parent
+    clean_prefix = _clean_prefix(prefix)
+    stem = f"{clean_prefix}-split" if clean_prefix else "split"
 
-    # Part 1
-    name1 = f"split-{half1}-part1.pdf"
-    out1 = fitz.open()
-    out1.insert_pdf(doc, from_page=0, to_page=half1 - 1)
-    out1.save(str(folder / name1), garbage=0, deflate=False)
-    out1.close()
+    try:
+        doc = fitz.open(str(path))
+    except Exception as e:
+        return {"error": f"Cannot open PDF: {e}"}
 
-    # Part 2
-    name2 = f"split-{half2}-part2.pdf"
-    out2 = fitz.open()
-    out2.insert_pdf(doc, from_page=half1, to_page=total - 1)
-    out2.save(str(folder / name2), garbage=0, deflate=False)
-    out2.close()
+    files: list[dict] = []
+    written: list[Path] = []
+    try:
+        total = len(doc)
+        if total < parts:
+            return {"error": f"Cannot split a {total}-page PDF into {parts} parts "
+                             f"(each part needs at least 1 page)."}
 
-    doc.close()
+        base, extra = divmod(total, parts)
+        sizes = [base + 1 if i < extra else base for i in range(parts)]
+        names = [f"{stem}-{size}-part{i}.pdf" for i, size in enumerate(sizes, 1)]
+
+        # The original is deleted afterwards, so overwriting any file here could lose pages
+        clash = next((n for n in names if (folder / n).exists()), None)
+        if clash:
+            return {"error": f"{clash} already exists in this folder. "
+                             f"Use a different prefix."}
+
+        start = 0
+        for name, size in zip(names, sizes):
+            out_path = folder / name
+            with fitz.open() as out:
+                out.insert_pdf(doc, from_page=start, to_page=start + size - 1)
+                written.append(out_path)
+                out.save(str(out_path), garbage=0, deflate=False)
+            files.append({"filename": name, "pages": size,
+                          "from_page": start + 1, "to_page": start + size})
+            start += size
+    except Exception as e:
+        # Don't leave a half-split set behind; the original stays untouched
+        for p in written:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"error": f"Failed to split PDF: {e}"}
+    finally:
+        doc.close()
 
     # Remove original
     try:
@@ -177,12 +215,9 @@ def split_pdf_half(pdf_path: str) -> dict:
     return {
         "status": "ok",
         "total_pages": total,
-        "files": [
-            {"filename": name1, "pages": half1},
-            {"filename": name2, "pages": half2},
-        ],
+        "parts": parts,
+        "files": files,
     }
-
 def merge_pdfs(pdf_paths: list[str]) -> dict:
 
     if not pdf_paths or len(pdf_paths) < 2:

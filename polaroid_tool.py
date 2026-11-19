@@ -72,7 +72,7 @@ _UPS = {
     "magnet": 18,
     "poster": 100
 }
-
+_SKIP_VARIANTS = {"4x6"}
 
 import random
 
@@ -372,6 +372,9 @@ def _run_polaroid(ship_folder_path: str, task_id: str):
             pre_name = pre_dir.name
             if pre_name.lower().rstrip().endswith("sticker"):
                 continue
+
+            if _detect_variant(pre_name) in _SKIP_VARIANTS:
+                continue
             if _pdf_already_exists(output_dir, _extract_order_id(pre_name),
                            pre_name, _is_special(pre_name)):
                 continue
@@ -409,6 +412,26 @@ def _run_polaroid(ship_folder_path: str, task_id: str):
             variant = _detect_variant(folder_name)
             order_id = _extract_order_id(folder_name)
             special = _is_special(folder_name)
+
+
+
+            if variant in _SKIP_VARIANTS:
+                skipped_count += 1
+                pct = 10 + int((oi + 1) / total_orders * 85)
+                _emit(q, stage="process", pct=pct,
+                  detail=f"Skipped ({variant} order): {folder_name}",
+                  done=False, order_index=oi, order_total=total_orders,
+                  order_name=folder_name, status="skipped")
+                results.append({
+                "folder": folder_name, "variant": variant,
+                "order_id": order_id or "—", "status": "skipped",
+                "pdfs": 0, "photos": 0,
+            })
+                continue
+
+
+
+
             layout_key = _VARIANT_TO_LAYOUT[variant]
             layout = LAYOUTS[layout_key]
             ups = _UPS[variant]

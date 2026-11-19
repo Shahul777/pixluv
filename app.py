@@ -813,12 +813,20 @@ def _run_module1(folder_path: str, task_id: str):
         _emit(q, stage="cleanup", pct=0,
               detail="Deleting old combined PDFs and ZIP files...")
 
-        for f in folder.iterdir():
-            if not f.is_file():
+        # for f in folder.iterdir():
+        #     if not f.is_file():
+        #         continue
+        #     if f.suffix.lower() == ".pdf" and _is_combined(f.stem):
+        #         f.unlink()
+
+        label_dir = folder / "label"
+
+        for d in (folder, label_dir):
+            if not d.is_dir():
                 continue
-            if f.suffix.lower() == ".pdf" and _is_combined(f.stem):
-                f.unlink()
-            
+            for f in d.iterdir():
+                if f.is_file()  and f.suffix.lower() == ".pdf" and _is_combined(f.stem):
+                    f.unlink()
 
         _emit(q, stage="cleanup", pct=5, detail="Old files cleaned up.")
 
@@ -950,33 +958,90 @@ def _run_module1(folder_path: str, task_id: str):
         _emit(q, stage="combine", pct=48,
               detail="Combining PDFs (lossless)...")
 
-        non_4x3_count = sum(1 for item in sorted_list if item["variant"] != "4x3")
-        combined_name = f"{total}-combined-{non_4x3_count}.pdf"
-        combined_path = folder / combined_name
-        combined_doc = fitz.open()
 
-        for i, item in enumerate(sorted_list):
-            src_path = folder / item["new_name"]
-            if not src_path.exists():
+
+
+
+
+        # 1st combined PDF: every variant except 4x6 (sorted order kept);
+        # 2nd combined PDF: 4x6 orders only. Indexing above is unchanged.
+        main_items = [item for item in sorted_list if item["variant"] != "4x6"]
+        items_4x6 = [item for item in sorted_list if item["variant"] == "4x6"]
+        non_4x3_count = sum(1 for item in main_items if item["variant"] != "4x3")
+        combined_name = (f"{len(main_items)}-combined-{non_4x3_count}.pdf"
+                         if main_items else "")
+        combined_name_4x6 = (f"{len(items_4x6)}-combined-4x6.pdf"
+                             if items_4x6 else "")
+
+
+        label_dir.mkdir(exist_ok=True)
+
+        done_count = 0
+        for out_name, group_items in ((combined_name, main_items),
+                                      (combined_name_4x6, items_4x6)):
+            if not group_items:
                 continue
-            src_doc = fitz.open(str(src_path))
-            combined_doc.insert_pdf(src_doc)
-            src_doc.close()
+            combined_doc = fitz.open()
+            for item in group_items:
+                done_count += 1
+                src_path = folder / item["new_name"]
+                if not src_path.exists():
+                    continue
+                src_doc = fitz.open(str(src_path))
+                combined_doc.insert_pdf(src_doc)
+                src_doc.close()
 
-            done_count = i + 1
-            pct = 48 + int((done_count / total) * 32)
-            elapsed = time.perf_counter() - t0
-            rate = done_count / elapsed if elapsed > 0 else 1
-            remaining = (total - done_count) / rate if rate > 0 else 0
-            _emit(q, stage="combine", pct=pct,
-                  detail=f"Combined {done_count}/{total} PDFs",
-                  eta_sec=remaining)
+                pct = 48 + int((done_count / total) * 32)
+                elapsed = time.perf_counter() - t0
+                rate = done_count / elapsed if elapsed > 0 else 1
+                remaining = (total - done_count) / rate if rate > 0 else 0
+                _emit(q, stage="combine", pct=pct,
+                      detail=f"Combined {done_count}/{total} PDFs",
+                      eta_sec=remaining)
 
-        combined_doc.save(str(combined_path), deflate=False, garbage=0)
-        combined_doc.close()
+            combined_doc.save(str(label_dir / out_name), deflate=False, garbage=0)
+            combined_doc.close()
 
         _emit(q, stage="combine", pct=80,
-              detail=f"Created {combined_name}")
+              detail="Created in label folder" + " and ".join(
+                  n for n in (combined_name, combined_name_4x6) if n))
+
+        _emit(q, stage="report", pct=85,
+              detail="Generating report.txt...")
+
+
+
+
+
+        
+
+        # non_4x3_count = sum(1 for item in sorted_list if item["variant"] != "4x3")
+        # combined_name = f"{total}-combined-{non_4x3_count}.pdf"
+        # combined_path = folder / combined_name
+        # combined_doc = fitz.open()
+
+        # for i, item in enumerate(sorted_list):
+        #     src_path = folder / item["new_name"]
+        #     if not src_path.exists():
+        #         continue
+        #     src_doc = fitz.open(str(src_path))
+        #     combined_doc.insert_pdf(src_doc)
+        #     src_doc.close()
+
+        #     done_count = i + 1
+        #     pct = 48 + int((done_count / total) * 32)
+        #     elapsed = time.perf_counter() - t0
+        #     rate = done_count / elapsed if elapsed > 0 else 1
+        #     remaining = (total - done_count) / rate if rate > 0 else 0
+        #     _emit(q, stage="combine", pct=pct,
+        #           detail=f"Combined {done_count}/{total} PDFs",
+        #           eta_sec=remaining)
+
+        # combined_doc.save(str(combined_path), deflate=False, garbage=0)
+        # combined_doc.close()
+
+        # _emit(q, stage="combine", pct=80,
+        #       detail=f"Created {combined_name}")
 
         _emit(q, stage="report", pct=85,
               detail="Generating report.txt...")
@@ -1049,6 +1114,7 @@ def _run_module1(folder_path: str, task_id: str):
               result={
                   "sorted_list": sorted_list,
                   "combined_pdf": combined_name,
+                  "combined_pdf_4x6": combined_name_4x6,
                 "unique_ids": num_orders,
         "total_boards": total_boards,
         "boards_4x3": boards_4x3,
@@ -1786,7 +1852,7 @@ def fl_process():
 
 
 
-from pdf_handler import split_combined_pdf, split_pdf_half,merge_pdfs
+from pdf_handler import split_combined_pdf, split_pdf_parts,merge_pdfs
 
 _file_dialog_lock = threading.Lock()
 
@@ -1865,8 +1931,8 @@ def pdf_handler_split():
     if "error" in result:
         return jsonify(result), 400
     return jsonify(result)
-@app.route("/pdf-handler/split-half", methods=["POST"])
-def pdf_handler_split_half():
+@app.route("/pdf-handler/split-parts", methods=["POST"])
+def pdf_handler_split_parts():
     """Split a PDF into two equal halves."""
     data = request.get_json(silent=True) or {}
     pdf_path = data.get("pdf_path", "").strip().strip('"')
@@ -1875,7 +1941,12 @@ def pdf_handler_split_half():
     pdf_path = os.path.normpath(pdf_path)
     if not os.path.isfile(pdf_path):
         return jsonify({"error": f"File not found: {pdf_path}"}), 400
-    result = split_pdf_half(pdf_path)
+    try:
+        parts = int(str(data.get("parts", 2)).strip())
+    except ValueError:
+        return jsonify({"error": "Number of parts must be a whole number."}), 400
+    prefix = str(data.get("prefix") or "")
+    result = split_pdf_parts(pdf_path, parts, prefix)
     if "error" in result:
         return jsonify(result), 400
     return jsonify(result)

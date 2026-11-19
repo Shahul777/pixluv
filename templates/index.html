@@ -1273,6 +1273,7 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
         <div class="summary-item">4x6 Boards: <span id="sumBoards4x6">-</span></div>
         <div class="summary-item">Time: <span id="sumTime">-</span></div>
         <div class="summary-item">Combined PDF: <span id="sumPdf">-</span></div>
+        <div class="summary-item">4x6 Combined PDF: <span id="sumPdf4x6">-</span></div>
     </div>
 </div>
 
@@ -1328,6 +1329,27 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
   <button class="btn btn-outline ph-browse-btn" data-target="phSplitFile"
     style="padding:10px 16px;" title="Choose a PDF from your computer">&#128193; Browse</button>
 </div>
+
+
+
+
+
+<div class="form-group" style="max-width:90px;">
+    <label for="phHalfParts" style="font-size:.72rem;">Parts</label>
+    <input type="number" class="form-input" id="phHalfParts" value="2" min="2" step="1"
+      style="padding:8px 10px;text-align:center;">
+  </div>
+  <div class="form-group" style="max-width:170px;">
+    <label for="phHalfPrefix" style="font-size:.72rem;">Name Prefix (optional)</label>
+    <input type="text" class="form-input" id="phHalfPrefix" placeholder="e.g. flipkart"
+      style="padding:8px 10px;">
+  </div>
+
+
+
+
+
+
             <div>
                 <button id="phSplitBtn" class="btn btn-primary">&#9986; Split</button>
             </div>
@@ -2991,7 +3013,8 @@ function enableControls() {
             document.getElementById('sumBoards3x2').textContent = r.boards_3x2;
             document.getElementById('sumBoards3x3').textContent = r.boards_3x3;
                     document.getElementById('sumTime').textContent = r.elapsed + 's';
-                    document.getElementById('sumPdf').textContent = r.combined_pdf;
+                    document.getElementById('sumPdf').textContent = r.combined_pdf ? 'label\\' + r.combined_pdf : '-';
+                    document.getElementById('sumPdf4x6').textContent = r.combined_pdf_4x6 ? 'label\\' + r.combined_pdf_4x6 : '-';
                     document.getElementById('sumZip').textContent = r.zip_file;
                     $summary.classList.add('visible');
 
@@ -5691,7 +5714,72 @@ document.querySelectorAll('.ph-browse-btn').forEach(function(btn) {
       $splitBtn.innerHTML = '&#9986; Split';
     });
   });
+// var $halfFile = document.getElementById('phHalfFile');
+// var $halfBtn = document.getElementById('phHalfBtn');
+// var $halfStatus = document.getElementById('phHalfStatus');
+// var $halfStatusText = document.getElementById('phHalfStatusText');
+// var $halfSummary = document.getElementById('phHalfSummary');
+// var $halfResults = document.getElementById('phHalfResults');
+// var $halfPill = document.getElementById('phHalfPill');
+
+// $halfBtn.addEventListener('click', function() {
+//     var pdfPath = $halfFile.value.trim();
+//     if (!pdfPath) { showAlert('danger', 'Enter the path to the PDF.'); return; }
+
+//     $halfBtn.disabled = true;
+//     $halfBtn.textContent = 'Processing...';
+//     $halfPill.className = 'status-pill pill-running';
+//     $halfPill.innerHTML = '&#9679; Running';
+//     $halfStatus.style.display = 'block';
+//     $halfStatusText.textContent = 'Splitting PDF in half...';
+//     $halfSummary.style.display = 'none';
+
+//     fetch('/pdf-handler/split-half', {
+//         method: 'POST',
+//         headers: {'Content-Type': 'application/json'},
+//         body: JSON.stringify({pdf_path: pdfPath})
+//     })
+//     .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+//     .then(function(res) {
+//         if (!res.ok || res.data.error) {
+//             showAlert('danger', res.data.error || 'Split failed.');
+//             $halfPill.className = 'status-pill pill-pending';
+//             $halfPill.textContent = 'Ready';
+//             $halfStatus.style.display = 'none';
+//             return;
+//         }
+//         var d = res.data;
+//         $halfPill.className = 'status-pill pill-done';
+//         $halfPill.innerHTML = '&#10003; Done';
+//         $halfStatus.style.display = 'none';
+//         $halfSummary.style.display = 'block';
+
+//         var html = '<p style="margin-bottom:10px;">Total pages: <strong>' + d.total_pages + '</strong></p>';
+//         html += '<table style="width:100%; font-size:.82rem; border-collapse:collapse;">';
+//         html += '<thead style="border-bottom:1px solid rgba(255,255,255,0.1);"><tr><th style="padding:6px 10px; text-align:left;">File</th><th style="padding:6px 10px; text-align:left;">Pages</th></tr></thead><tbody>';
+//         d.files.forEach(function(f) {
+//             html += '<tr><td style="padding:6px 10px; color:#a78bfa;">' + f.filename + '</td><td style="padding:6px 10px;">' + f.pages + '</td></tr>';
+//         });
+//         html += '</tbody></table>';
+//         $halfResults.innerHTML = html;
+//     })
+//     .catch(function(e) {
+//         showAlert('danger', 'Error: ' + e.message);
+//         $halfPill.className = 'status-pill pill-pending';
+//         $halfPill.textContent = 'Ready';
+//         $halfStatus.style.display = 'none';
+//     })
+//     .finally(function() {
+//         $halfBtn.disabled = false;
+//         $halfBtn.innerHTML = '&#9986; Split Half';
+//     });
+// });
+
+
+// — Split into Parts functionality —
 var $halfFile = document.getElementById('phHalfFile');
+var $halfParts = document.getElementById('phHalfParts');
+var $halfPrefix = document.getElementById('phHalfPrefix');
 var $halfBtn = document.getElementById('phHalfBtn');
 var $halfStatus = document.getElementById('phHalfStatus');
 var $halfStatusText = document.getElementById('phHalfStatusText');
@@ -5699,58 +5787,68 @@ var $halfSummary = document.getElementById('phHalfSummary');
 var $halfResults = document.getElementById('phHalfResults');
 var $halfPill = document.getElementById('phHalfPill');
 
+function escPh(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
 $halfBtn.addEventListener('click', function() {
-    var pdfPath = $halfFile.value.trim();
-    if (!pdfPath) { showAlert('danger', 'Enter the path to the PDF.'); return; }
+  var pdfPath = $halfFile.value.trim();
+  if (!pdfPath) { showAlert('danger', 'Enter the path to the PDF.'); return; }
+  var parts = Number($halfParts.value);
+  if (!Number.isInteger(parts) || parts < 2) {
+    showAlert('danger', 'Enter the number of parts as a whole number (2 or more).');
+    return;
+  }
+  var prefix = $halfPrefix.value.trim();
 
-    $halfBtn.disabled = true;
-    $halfBtn.textContent = 'Processing...';
-    $halfPill.className = 'status-pill pill-running';
-    $halfPill.innerHTML = '&#9679; Running';
-    $halfStatus.style.display = 'block';
-    $halfStatusText.textContent = 'Splitting PDF in half...';
-    $halfSummary.style.display = 'none';
+  $halfBtn.disabled = true;
+  $halfBtn.textContent = 'Processing...';
+  $halfPill.className = 'status-pill pill-running';
+  $halfPill.innerHTML = '&#9679; Running';
+  $halfStatus.style.display = 'block';
+  $halfStatusText.textContent = 'Splitting PDF into ' + parts + ' parts...';
+  $halfSummary.style.display = 'none';
 
-    fetch('/pdf-handler/split-half', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({pdf_path: pdfPath})
-    })
-    .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
-    .then(function(res) {
-        if (!res.ok || res.data.error) {
-            showAlert('danger', res.data.error || 'Split failed.');
-            $halfPill.className = 'status-pill pill-pending';
-            $halfPill.textContent = 'Ready';
-            $halfStatus.style.display = 'none';
-            return;
-        }
-        var d = res.data;
-        $halfPill.className = 'status-pill pill-done';
-        $halfPill.innerHTML = '&#10003; Done';
-        $halfStatus.style.display = 'none';
-        $halfSummary.style.display = 'block';
+  fetch('/pdf-handler/split-parts', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({pdf_path: pdfPath, parts: parts, prefix: prefix})
+  })
+  .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
+  .then(function(res) {
+    if (!res.ok || res.data.error) {
+      showAlert('danger', res.data.error || 'Split failed.');
+      $halfPill.className = 'status-pill pill-pending';
+      $halfPill.textContent = 'Ready';
+      $halfStatus.style.display = 'none';
+      return;
+    }
+    var d = res.data;
+    $halfPill.className = 'status-pill pill-done';
+    $halfPill.innerHTML = '&#10003; Done';
+    $halfStatus.style.display = 'none';
+    $halfSummary.style.display = 'block';
 
-        var html = '<p style="margin-bottom:10px;">Total pages: <strong>' + d.total_pages + '</strong></p>';
-        html += '<table style="width:100%; font-size:.82rem; border-collapse:collapse;">';
-        html += '<thead style="border-bottom:1px solid rgba(255,255,255,0.1);"><tr><th style="padding:6px 10px; text-align:left;">File</th><th style="padding:6px 10px; text-align:left;">Pages</th></tr></thead><tbody>';
-        d.files.forEach(function(f) {
-            html += '<tr><td style="padding:6px 10px; color:#a78bfa;">' + f.filename + '</td><td style="padding:6px 10px;">' + f.pages + '</td></tr>';
-        });
-        html += '</tbody></table>';
-        $halfResults.innerHTML = html;
-    })
-    .catch(function(e) {
-        showAlert('danger', 'Error: ' + e.message);
-        $halfPill.className = 'status-pill pill-pending';
-        $halfPill.textContent = 'Ready';
-        $halfStatus.style.display = 'none';
-    })
-    .finally(function() {
-        $halfBtn.disabled = false;
-        $halfBtn.innerHTML = '&#9986; Split Half';
+    var html = '<p style="margin-bottom:10px;">Total pages: <strong>' + d.total_pages + '</strong>' +
+      ' &middot; Parts: <strong>' + d.files.length + '</strong></p>';
+    html += '<table style="width:100%; font-size:.82rem; border-collapse:collapse;">';
+    html += '<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1);"><th style="padding:6px 10px; text-align:left;">File</th><th style="padding:6px 10px; text-align:left;">Pages</th><th style="padding:6px 10px; text-align:left;">Page Range</th></tr></thead><tbody>';
+    d.files.forEach(function(f) {
+      html += '<tr><td style="padding:6px 10px; color:#a78bfa;">' + escPh(f.filename) + '</td><td style="padding:6px 10px;">' + f.pages + '</td><td style="padding:6px 10px;">' + f.from_page + '&ndash;' + f.to_page + '</td></tr>';
     });
+    html += '</tbody></table>';
+    $halfResults.innerHTML = html;
+  })
+  .catch(function(e) {
+    showAlert('danger', 'Error: ' + e.message);
+    $halfPill.className = 'status-pill pill-pending';
+    $halfPill.textContent = 'Ready';
+    $halfStatus.style.display = 'none';
+  })
+  .finally(function() {
+    $halfBtn.disabled = false;
+    $halfBtn.innerHTML = '&#9986; Split';
+  });
 });
+
   // — Merge functionality —
   var $mergeList = document.getElementById('phMergeList');
   var $addPdfBtn = document.getElementById('phAddPdfBtn');
