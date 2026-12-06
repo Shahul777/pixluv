@@ -23,7 +23,7 @@ from flipkart_orders import read_report_entries as read_flipkart_report
 import uuid
 
 # --- Import image-placement engine from imageplacer.py ---
-from imageplacer import (LAYOUTS, SUPPORTED_EXTENSIONS, generate_pdf,generate_poster_pdf,prepare_preview,PAGE_W,PAGE_H)
+from imageplacer import (LAYOUTS, SUPPORTED_EXTENSIONS, generate_pdf,generate_poster_pdf,prepare_preview,PAGE_W,PAGE_H,lower_thread_priority)
 
 polaroid_bp = Blueprint("polaroid", __name__)
 log = logging.getLogger("polaroid")
@@ -37,7 +37,9 @@ _preview_data: dict[str, dict] = {}  # task_id -> {images, even
 _preview_lock = threading.Lock()
 _preview_tmp_dirs: dict[str, str] = {}  # task_id -> temp dir pa
 SETTING_BASE_FOLDER = "polaroid_base_folder"
-_pdf_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf-gen")
+_pdf_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf-gen", initializer=lower_thread_priority)
+
+_preview_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pv-prep")
 # Variant regex: ends with -3x2 or -3x3 (case-insensitive)
 _VARIANT_SUFFIX_RE = re.compile(r"-(3x[23]|4x[46]|5x7|magnet|poster)\s*$", re.IGNORECASE)
 
@@ -323,13 +325,45 @@ def _pdf_already_exists(output_dir: Path, order_id: str | None, folder_name: str
     return False
 
 # --- Core processing thread ---
+# ── Core processing thread ──────────────────────────────────────────────────
 
+def _build_preview_files(batch: list[str], layout: dict, oi: int, pi: int,
+                         task_id: str):
+    """Render preview thumbnails for one PDF batch into a fresh temp dir.
+    Returns (preview_dir, preview_urls, preview_overflows)."""
+    preview_items = prepare_preview(batch, layout)
+    preview_dir = tempfile.mkdtemp(prefix="basa_preview_")
+    preview_urls = []
+    preview_overflows = []
+    for pv in preview_items:
+        fname = f"prev_o{oi}_p{pi}_{pv['index']:02d}.jpg"
+        pv_path = os.path.join(preview_dir, fname)
+        pv["img"].save(pv_path, "JPEG", quality=70)
+        preview_urls.append(f"/polaroid/preview-img/{task_id}/{fname}")
+        preview_overflows.append({
+            "index": pv["index"],
+            "overflow_x": pv["overflow_x"],
+            "overflow_y": pv["overflow_y"],
+        })
+    return preview_dir, preview_urls, preview_overflows
+
+
+def _discard_prefetched(fut) -> None:
+    """Remove the temp dir of a prefetched preview that was never shown."""
+    def _cleanup(f):
+        try:
+            shutil.rmtree(f.result()[0], ignore_errors=True)
+        except Exception:
+            pass
+    if not fut.cancel():
+        fut.add_done_callback(_cleanup)
 def _run_polaroid(ship_folder_path: str, task_id: str):
     q = _get_q(task_id)
     if q is None:
         return
 
     t0 = time.perf_counter()
+    _prefetch: dict[tuple[int, int], object] = {}
 
     try:
         ship_folder = Path(ship_folder_path)
@@ -392,6 +426,39 @@ def _run_polaroid(ship_folder_path: str, task_id: str):
       detail=f"{total_preview_pdfs} PDF"
              f"{'' if total_preview_pdfs == 1 else 's'} to review.",
       done=False)
+        
+
+
+
+
+
+        preview_plan: list[tuple[int, int, list[str], dict]] = []
+        for plan_oi, plan_dir in enumerate(order_dirs):
+            plan_imgs = scanned_images.get(str(plan_dir))
+            if not plan_imgs:
+                continue
+            plan_variant = _detect_variant(plan_dir.name)
+            plan_layout = LAYOUTS[_VARIANT_TO_LAYOUT[plan_variant]]
+            plan_ups = _UPS[plan_variant]
+            for plan_pi in range(math.ceil(len(plan_imgs) / plan_ups)):
+                preview_plan.append((
+                plan_oi, plan_pi,
+                plan_imgs[plan_pi * plan_ups:(plan_pi + 1) * plan_ups],
+                plan_layout,
+            ))
+        plan_pos = {(j[0], j[1]): n for n, j in enumerate(preview_plan)}
+
+        def _prefetch_at(n: int) -> None:
+            if 0 <= n < len(preview_plan):
+                p_oi, p_pi, p_batch, p_layout = preview_plan[n]
+                if (p_oi, p_pi) not in _prefetch:
+                    _prefetch[(p_oi, p_pi)] = _preview_executor.submit(
+                    _build_preview_files, p_batch, p_layout,
+                    p_oi, p_pi, task_id)
+
+        _prefetch_at(0)
+
+
 
 # --- Stage: process orders ----------------------------------------
 
@@ -493,20 +560,26 @@ def _run_polaroid(ship_folder_path: str, task_id: str):
 
               
                 preview_pdf_no += 1
-                preview_items = prepare_preview(batch, layout)
-                preview_dir = tempfile.mkdtemp(prefix="basa_preview_")
-                preview_urls = []
-                preview_overflows = []
-                for pv in preview_items:
-                    fname = f"prev_o{oi}_p{pi}_{pv['index']:02d}.jpg"
-                    pv_path = os.path.join(preview_dir, fname)
-                    pv["img"].save(pv_path, "JPEG", quality=70)
-                    preview_urls.append(f"/polaroid/preview-img/{task_id}/{fname}")
-                    preview_overflows.append({
-                            "index": pv["index"],
-                            "overflow_x": pv["overflow_x"],
-                         "overflow_y": pv["overflow_y"],
-                        })
+
+
+                preview_dir = None
+                fut = _prefetch.pop((oi, pi), None)
+                if fut is not None:
+                    try:
+                        preview_dir, preview_urls, preview_overflows = fut.result()
+                    except Exception:
+                        log.exception("Preview prefetch failed for %s; "
+                      "rendering directly", label)
+                        preview_dir = None
+                if preview_dir is None:
+                    preview_dir, preview_urls, preview_overflows = \
+                        _build_preview_files(batch, layout, oi, pi, task_id)
+
+# Render the following preview while the user reviews this one
+                cur_pos = plan_pos.get((oi, math.pi))
+                if cur_pos is not None:
+                    _prefetch_at(cur_pos + 1)
+      
 
         # Store preview data and create wait event
                 confirm_event = threading.Event()
@@ -653,6 +726,11 @@ def _run_polaroid(ship_folder_path: str, task_id: str):
     except Exception as exc:
         _emit(q, stage="error", pct=0, detail="", done=True,
               error=str(exc))
+
+    finally:
+        for leftover in _prefetch.values():
+            _discard_prefetched(leftover)
+        _prefetch.clear()
 
 # --- Routes ------------------------------------------------------
 

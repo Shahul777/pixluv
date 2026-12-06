@@ -1,4 +1,5 @@
 """Basa - Web-based Pre-Printing Workflow"""
+
 import io
 import os
 import uuid
@@ -6,6 +7,7 @@ import shutil
 import logging
 import tempfile
 from pathlib import Path
+
 
 from flask import Flask, render_template, request, send_file, jsonify
 from werkzeug.utils import secure_filename
@@ -19,6 +21,7 @@ from PIL import ImageEnhance
 from PIL import ImageFilter
 from PIL import ImageStat
 from natsort import natsorted
+from concurrent.futures import ThreadPoolExecutor
 try:
     import pillow_heif
     pillow_heif.register_heif_opener()
@@ -35,6 +38,79 @@ except ImportError:
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-8s %(message)s")
 log = logging.getLogger("basa-web")
+def _install_fast_a85() -> None:
+    """ReportLab ASCII85-encodes every image with a pure-Python loop when its
+    optional C extension is missing.  That loop dominates PDF time and holds
+    the GIL (stalling the web server).  Swap in a numpy encoder that produces
+    exactly the same text; any problem falls back to ReportLab's own."""
+    try:
+        import base64
+        import numpy as np
+        from reportlab.lib import rl_accel
+        from reportlab.pdfbase import pdfdoc, pdfutils
+        from reportlab.pdfgen import pdfimages
+    except Exception:
+        return
+
+    original = rl_accel.asciiBase85Encode
+    if getattr(original, "__module__", "") != "reportlab.lib.rl_accel":
+        return  # C accelerator already active
+
+    def fast_a85(data):
+        if not isinstance(data, (bytes, bytearray)):
+            return original(data)
+        try:
+            n_whole = len(data) // 4
+            words = np.frombuffer(data, dtype=">u4", count=n_whole).astype(np.uint32)
+            digits = np.empty((n_whole, 5), dtype=np.uint8)
+            rem = words.copy()
+            for col in range(4, -1, -1):
+                digits[:, col] = rem % 85 + 33
+                rem //= 85
+            zero = words == 0
+            digits[zero, 0] = ord("z")
+            keep = np.ones((n_whole, 5), dtype=bool)
+            keep[zero, 1:] = False
+            tail = bytes(data[n_whole * 4:])
+            tail_enc = base64.a85encode(tail) if tail else b""
+            return (digits[keep].tobytes() + tail_enc).decode("latin-1") + "~>"
+        except Exception:
+            return original(data)
+
+    sample = bytes(range(256)) * 3 + b"\0\0\0\0\0\0\0\xff\xff\x01"
+    if fast_a85(sample) != original(sample):
+        log.warning("Fast ASCII85 self-check failed; using ReportLab default")
+        return
+    for mod in (rl_accel, pdfdoc, pdfutils, pdfimages):
+        if getattr(mod, "asciiBase85Encode", None) is original:
+            mod.asciiBase85Encode = fast_a85
+
+
+_install_fast_a85()
+
+
+def lower_thread_priority() -> None:
+    """Thread-pool initializer: run background work below normal priority so
+    the preview / web server threads always get the CPU first (Windows)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.SetThreadPriority(k32.GetCurrentThread(), -1)  # BELOW_NORMAL
+    except Exception:
+        pass
+
+
+# Shared pool for per-photo processing inside a PDF
+_IMG_WORKERS = min(8, max(2, (os.cpu_count() or 4) - 1))
+_img_executor = ThreadPoolExecutor(max_workers=_IMG_WORKERS,
+                                   thread_name_prefix="img-proc",
+                                   initializer=lower_thread_priority)
+
+_preview_img_executor = ThreadPoolExecutor(max_workers=_IMG_WORKERS,
+                                           thread_name_prefix="pv-img")
+
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 600 * 1024 * 1024
@@ -407,21 +483,32 @@ offsets: list[dict] | None = None) -> None:
     max_slots = cols * rows
 
     try:
-        processed: list[str] = []
-        for idx, src in enumerate(image_paths):
+        def _process_one(idx: int, src: str):
+            tmp_path = os.path.join(tmp_dir, f"img_{idx:02d}.jpg")
+            off = (offsets[idx] if offsets and idx < len(offsets)
+                else {"x": 0.5, "y": 0.5, "mode": "fill", "rotation":0,"zoom": 1.0})
             try:
-                tmp_path = os.path.join(tmp_dir, f"img_{idx:02d}.jpg")
-                off = (offsets[idx] if offsets and idx < len(offsets)
-                   else {"x": 0.5, "y": 0.5, "mode": "fill", "rotation":0,"zoom": 1.0})
                 process_image(src, tmp_path, layout,
                           off.get("x", 0.5), off.get("y", 0.5),
                           mode=off.get("mode", "fill"),
                           rotation=off.get("rotation", 0),
                           zoom=off.get("zoom", 1.0))
-                tmp_files.append(tmp_path)
-                processed.append(tmp_path)
+                return tmp_path
             except Exception:
                 log.exception("Skipping corrupted image: %s", src)
+                return None
+
+
+        futures = [_img_executor.submit(_process_one, idx, src)
+            for idx, src in enumerate(image_paths)]
+        processed: list[str] = []
+        for fut in futures:
+            tmp_path = fut.result()
+            if tmp_path is not None:
+                tmp_files.append(tmp_path)
+                processed.append(tmp_path)
+
+     
 
         while len(processed) < max_slots:
             ph_path = os.path.join(tmp_dir, f"placeholder_{len(processed):02d}.jpg")
@@ -529,8 +616,8 @@ def prepare_preview(image_paths: list[str], layout: dict,
                     max_cell_px: int = 200) -> list[dict]:
 
     fw, fh = layout["frame_w_px"], layout["frame_h_px"]
-    results = []
-    for idx, src in enumerate(image_paths):
+
+    def _one(idx: int, src: str):
         try:
             # img = Image.open(src)
             img = _open_image(src)
@@ -575,15 +662,19 @@ def prepare_preview(image_paths: list[str], layout: dict,
                 img = img.rotate(-90, expand=True)
                 overflow_x, overflow_y = overflow_y, overflow_x
 
-            results.append({
+            return {
                 "index": idx,
                 "img": img,
                 "overflow_x": overflow_x,
                 "overflow_y": overflow_y,
-            })
+            }
         except Exception:
             log.exception("Preview: skipping corrupted image %s", src)
-    return results
+            return None
+    futures = [_preview_img_executor.submit(_one, idx, src) for idx, src in enumerate(image_paths)]
+
+    return [r for r in (f.result() for f in futures) if r is not None]
+
 @app.route("/")
 def index():
     return render_template("index.html", layouts=LAYOUTS)

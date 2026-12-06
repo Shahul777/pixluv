@@ -10,6 +10,10 @@ import string as _string
 import threading
 from pathlib import Path
 from collections import OrderedDict
+import subprocess
+import sys
+import pdf_index_worker
+import label_scan_worker
 
 import fitz
 from flask import (
@@ -187,6 +191,10 @@ def _add_index_to_pdfs(folder: Path, sorted_list: list[dict],
 
     # --- stamp each PDF -------------------------------------------------
     total = len(sorted_list)
+    jobs: list[tuple[int, str, str]] = []
+
+
+
     for i, item in enumerate(sorted_list):
         pdf_path = folder / item["new_name"]
         if not pdf_path.exists():
@@ -194,71 +202,209 @@ def _add_index_to_pdfs(folder: Path, sorted_list: list[dict],
         prefix = idx_to_prefix.get(i, "")
         if not prefix:
             continue
+        jobs.append((i, str(pdf_path), prefix))
 
-        doc = None
-        tmp_path = pdf_path.with_suffix(".idx.pdf")
+    done_lock = threading.Lock()
+    done_count = 0
+
+    def _report(i: int, error: str | None) -> None:
+        nonlocal done_count
+        item = sorted_list[i]
+        if error is not None:
+            _m1_log.warning("Index skip %s: %s", item["new_name"], error)
+            return
+        if q:
+            with done_lock:
+                done_count += 1
+                n = done_count
+            pct = 30 + int(n / total * 10)
+            _emit(q, stage="index", pct=pct,
+                  detail=f"Indexed {n}/{total}: {idx_to_prefix[i]}{item['new_name']}")
+
+    if len(jobs) >= _INDEX_PARALLEL_MIN:
+        jobs = _stamp_index_parallel(jobs, _report)  # returns jobs left undone
+
+    for i, path, prefix in jobs:
         try:
-            doc = fitz.open(str(pdf_path))
-            for page in doc:
-                # Find bottom-most text span (the order-name label)
-                td = page.get_text("dict")
-                best_span = None
-                best_y = -1.0
-                for blk in td.get("blocks", []):
-                    if blk.get("type") != 0:
-                        continue
-                    for line in blk.get("lines", []):
-                        for span in line.get("spans", []):
-                            if span["text"].strip() and span["bbox"][3] > best_y:
-                                best_y = span["bbox"][3]
-                                best_span = span
-
-                if not best_span:
-                    continue
-
-                old_text = best_span["text"].strip()
-                new_text = f"{prefix}{old_text}"
-                fs = best_span["size"]
-                bbox = fitz.Rect(best_span["bbox"])
-
-                # white-out old label old_text
-                
-                                # white-out old label text
-                page.draw_rect(bbox + (-2, -1, 2, 1),
-                               color=None, fill=(1, 1, 1))
-
-                # insert new centred text
-                pw = page.rect.width
-                tw = fitz.get_text_length(new_text, fontname="helv",
-                                          fontsize=fs)
-                x = (pw - tw) / 2
-                page.insert_text((x, bbox.y1 - 1), new_text,
-                                 fontsize=fs, fontname="helv",
-                                 color=(0, 0, 0))
-
-            doc.save(str(tmp_path), garbage=0, deflate=False)
-            doc.close()
-            doc = None
-            tmp_path.replace(pdf_path)
-
-            if q:
-                pct = 30 + int((i + 1) / total * 10)
-                _emit(q, stage="index", pct=pct,
-                      detail=f"Indexed {i+1}/{total}: {prefix}{item['new_name']}")
+            pdf_index_worker.stamp_index(path, prefix)
+            _report(i, None)
         except Exception as exc:
-            _m1_log.warning("Index skip %s: %s", item["new_name"], exc)
-            if doc:
-                try:
-                    doc.close()
-                except Exception:
-                    pass
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            _report(i, str(exc))
 
     return oid_to_serial
 
+
+# Index stamping runs in separate worker processes (PyMuPDF is not
+# thread-safe).  Below this many PDFs the process start-up isn't worth it.
+_INDEX_PARALLEL_MIN = 4
+_INDEX_WORKER_SCRIPT = str(Path(__file__).with_name("pdf_index_worker.py"))
+
+
+def _stamp_index_parallel(jobs: list[tuple[int, str, str]],
+                          report) -> list[tuple[int, str, str]]:
+    """Stamp `jobs` across several worker processes.  Calls report(i, error)
+    for each finished job and returns any jobs a worker could not run (the
+    caller stamps those in-process, exactly as before)."""
+    job_q: queue.Queue = queue.Queue()
+    for job in jobs:
+        job_q.put(job)
+    undone: list[tuple[int, str, str]] = []
+    undone_lock = threading.Lock()
+    n_workers = min(len(jobs), 8, max(2, (os.cpu_count() or 2) - 1))
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def _worker_thread() -> None:
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, _INDEX_WORKER_SCRIPT],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                text=True, encoding="utf-8", creationflags=creationflags)
+        except Exception as exc:
+            _m1_log.warning("Index worker failed to start: %s", exc)
+            return
+        try:
+            while True:
+                try:
+                    job = job_q.get_nowait()
+                except queue.Empty:
+                    break
+                i, path, prefix = job
+                try:
+                    proc.stdin.write(json.dumps(
+                        {"i": i, "path": path, "prefix": prefix}) + "\n")
+                    proc.stdin.flush()
+                    reply = None
+                    for line in proc.stdout:
+                        if line.startswith(pdf_index_worker.RESULT_MARK):
+                            reply = json.loads(line[len(pdf_index_worker.RESULT_MARK):])
+                            break
+                    if reply is None:
+                        raise RuntimeError("worker exited unexpectedly")
+                except Exception as exc:
+                    _m1_log.warning("Index worker failed on %s: %s", path, exc)
+                    with undone_lock:
+                        undone.append(job)
+                    return
+                report(i, None if reply.get("ok") else
+                       reply.get("error", "unknown error"))
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+
+    threads = [threading.Thread(target=_worker_thread, daemon=True)
+               for _ in range(n_workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # Anything still queued (e.g. every worker failed) is done in-process
+    while True:
+        try:
+            undone.append(job_q.get_nowait())
+        except queue.Empty:
+            break
+    undone.sort()
+    return undone
+
+
+# Amazon label OCR runs in separate worker processes, one page per job.
+# Each worker gets a share of the CPU threads so they don't oversubscribe.
+_LABEL_PARALLEL_MIN = 2
+_LABEL_MAX_WORKERS = 8
+_LABEL_WORKER_SCRIPT = str(Path(__file__).with_name("label_scan_worker.py"))
+
+
+def _scan_label_pages_parallel(label_pdf: Path, total_pages: int,
+                               oid_to_serial: dict[str, int],
+                               progress) -> dict[int, list]:
+    """Scan label pages across worker processes.  Returns {page_num: quads}
+    for every page a worker finished; missing pages are scanned in-process
+    by the caller.  Calls progress(n_done) as pages finish."""
+    cpu = os.cpu_count() or 2
+    n_workers = min(total_pages, _LABEL_MAX_WORKERS, max(2, cpu // 2))
+    threads = max(1, cpu // n_workers)
+    _m1_log.info("Label OCR: %d worker processes x %d threads", n_workers, threads)
+
+    page_q: queue.Queue = queue.Queue()
+    for page_num in range(total_pages):
+        page_q.put(page_num)
+    results: dict[int, list] = {}
+    results_lock = threading.Lock()
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    init_line = json.dumps({"pdf": str(label_pdf),
+                            "oid_to_serial": oid_to_serial,
+                            "threads": threads}) + "\n"
+
+    def _read_reply(proc) -> dict:
+        for line in proc.stdout:
+            if line.startswith(label_scan_worker.RESULT_MARK):
+                return json.loads(line[len(label_scan_worker.RESULT_MARK):])
+        raise RuntimeError("worker exited unexpectedly")
+
+    def _worker_thread() -> None:
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, _LABEL_WORKER_SCRIPT],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                text=True, encoding="utf-8", creationflags=creationflags)
+        except Exception as exc:
+            _m1_log.warning("Label worker failed to start: %s", exc)
+            return
+        try:
+            proc.stdin.write(init_line)
+            proc.stdin.flush()
+            reply = _read_reply(proc)
+            if not reply.get("ok"):
+                _m1_log.warning("Label worker init failed: %s", reply.get("error"))
+                return
+            while True:
+                try:
+                    page_num = page_q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    proc.stdin.write(json.dumps({"page": page_num}) + "\n")
+                    proc.stdin.flush()
+                    reply = _read_reply(proc)
+                except Exception as exc:
+                    _m1_log.warning("Label worker failed on page %d: %s",
+                                    page_num + 1, exc)
+                    return
+                if not reply.get("ok"):
+                    _m1_log.warning("Label worker error on page %d: %s",
+                                    page_num + 1, reply.get("error"))
+                    continue
+                with results_lock:
+                    results[page_num] = reply["quads"]
+                    n_done = len(results)
+                progress(n_done)
+        except Exception as exc:
+            _m1_log.warning("Label worker failed: %s", exc)
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+
+    threads_list = [threading.Thread(target=_worker_thread, daemon=True)
+                    for _ in range(n_workers)]
+    for t in threads_list:
+        t.start()
+    for t in threads_list:
+        t.join()
+    return results
+    
 
 def _number_shipping_labels(output_folder: Path,
                             oid_to_serial: dict[str, int],
@@ -282,19 +428,6 @@ def _number_shipping_labels(output_folder: Path,
 
     _m1_log.info("Found label PDF: %s", label_pdf)
 
-    # Multiple regex patterns for matching Amazon order IDs
-    # Format: 404 - 3066465 - 3894751 -> last-4 =f 3894
-    amazon_re_strict = re.compile(
-        r"\d{3}\s*[-\u2013]\s*\d{7}\s*[-\u2013]\s*\d{3}(\d{4})"
-    )
-    # OCR-friendly: handles garbled dashes, extra spaces, dots
-    amazon_re_loose = re.compile(
-        r"(\d{3})\s*\S?\s*(\d{7})\s*\S?\s*\d{3}(\d{4})"
-    )
-    # With "Order" anchor (OCR may read "Id" as "ld", "1d", etc.)
-    amazon_re_order = re.compile(
-        r"[Oo]rder\s*[Il1]?[dD]?\s*[:\.]?\s*(\d{3})\s*\S?\s*(\d{7})\s*\S?\s*\d{3}(\d{4})"
-    )
 
     try:
         doc = fitz.open(str(label_pdf))
@@ -308,116 +441,53 @@ def _number_shipping_labels(output_folder: Path,
     matched_oids: set[str] = set()
     all_label_oids: set[str] = set()
     unrecognised_labels: list[str] = []
+    scanned: dict[int, list] = {}
+    parallel_scan = total_pages >= _LABEL_PARALLEL_MIN
+    if parallel_scan:
+        _m1_log.info("Label scan: %d pages, %d known order IDs: %s",
+                 total_pages, len(oid_to_serial), list(oid_to_serial.keys()))
 
-    # Pre-init OCR engine once
+        def _scan_progress(n: int) -> None:
+            if q:
+                _emit(q, stage="labels", pct=40 + int(n / total_pages * 7),
+                  detail=f"Labels: scanned page {n}/{total_pages}")
+
+        scanned = _scan_label_pages_parallel(label_pdf, total_pages,
+                                         oid_to_serial, _scan_progress)
+
     _ocr_engine = None
     _np_mod = None
-    try:
-        import numpy as _np_mod
-        from rapidocr_onnxruntime import RapidOCR
-        _ocr_engine = RapidOCR()
-        _m1_log.info("OCR engine initialized for label scanning")
-    except Exception as exc:
-        _m1_log.warning("OCR engine init failed: %s", exc)
+    if not parallel_scan or len(scanned) < total_pages:
+    # Pre-init OCR engine once
+        try:
+            _ocr_engine, _np_mod = label_scan_worker.init_ocr_engine()
+            _m1_log.info("OCR engine initialized for label scanning")
+        except Exception as exc:
+            _m1_log.warning("OCR engine init failed: %s", exc)
 
-    def _find_oid4(text: str) -> str | None:
-        """Try multiple strategies to extract 4-digit order ID from text."""
-        # Strategy 1: "Order Id:" anchor (most reliable with OCR)
-        m = amazon_re_order.search(text)
-        if m:
-            return m.group(3)
-        # Strategy 2: strict 3-7-7 pattern
-        m = amazon_re_strict.search(text)
-        if m:
-            return m.group(1)
-        # Strategy 3: loose 3-7-7 pattern
-        m = amazon_re_loose.search(text)
-        if m:
-            return m.group(3)
-        # Strategy 4: only if "Order" keyword is present somewhere in text,
-        # do a direct lookup of known 4-digit IDs (avoids false matched_oids
-                # on invoices/random text that happen to contain a 4-digit number)
-        if re.search(r"[Oo]rder", text):
-            for known_oid in oid_to_serial:
-                if known_oid in text:
-                    return known_oid
-        return None
+    if not parallel_scan:
 
-    _m1_log.info("Label scan: %d pages, %d known order IDs: %s",
+
+        _m1_log.info("Label scan: %d pages, %d known order IDs: %s",
                  total_pages, len(oid_to_serial), list(oid_to_serial.keys()))
 
     for page_num in range(total_pages):
         page = doc[page_num]
-        pw = page.rect.width
-        ph = page.rect.height
-        half_w = pw / 2
-        half_h = ph / 2
+        page_scan = scanned.get(page_num)
 
-        # 4 labels per page: top-left, bottom-left, top-right, bottom-right
-        quadrants = [
-            ("top-left",     fitz.Rect(0,      0,      half_w, half_h)),
-            ("bottom-left",  fitz.Rect(0,      half_h, half_w, ph)),
-            ("top-right",    fitz.Rect(half_w, 0,      pw,     half_h)),
-            ("bottom-right", fitz.Rect(half_w, half_h, pw,     ph)),
-        ]
+        for qi, (quad_name, clip) in enumerate(
+            label_scan_worker.label_quadrants(page)):
 
-        for quad_name, clip in quadrants:
+            if page_scan is not None:
+                oid4, log_records = page_scan[qi]
+                for level, msg, args in log_records:
 
-            oid4 = None
-            clip_h = clip.y1 - clip.y0
+                    _m1_log.log(level, msg, *args)
+            else:
+                oid4 = label_scan_worker.detect_quadrant(
+        page, page_num, quad_name, clip, oid_to_serial,
+        _ocr_engine, _np_mod, _m1_log)
 
-            # --- Strategy A: text extraction ---------
-            text = page.get_text("text", clip=clip).strip()
-            if text:
-                oid4 = _find_oid4(text)
-                if oid4:
-                    _m1_log.info("P%d %s: TEXT match -> %s", page_num+1, quad_name, oid4)
-                else:
-                    _m1_log.info("P%d %s: text found but no ID. Preview: %.100s",
-                                 page_num+1, quad_name, text.replace('\n', ' '))
-
-            # --- Strategy B: OCR on the Order Id region (middle band) -
-            if not oid4 and _ocr_engine is not None:
-                try:
-                    # Focus OCR on the middle section where "Order Id" line is
-                    # (roughly 30%-55% from top of each label quadrant)
-                    ocr_clip = fitz.Rect(
-                        clip.x0, clip.y0 + clip_h * 0.30,
-                        clip.x1, clip.y0 + clip_h * 0.55,
-                    )
-                    pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), clip=ocr_clip)
-                    img = PILImage.open(io.BytesIO(pix.tobytes("png")))
-                    
-                    result, _ = _ocr_engine(_np_mod.array(img))
-                    if result:
-                        ocr_text = " ".join(line[1] for line in result)
-                        oid4 = _find_oid4(ocr_text)
-                        if oid4:
-                            _m1_log.info("P%d %s: OCR-region match -> %s (text: %.80s)",
-                                         page_num+1, quad_name, oid4, ocr_text)
-                except Exception as exc:
-                    _m1_log.warning("P%d %s: OCR-region failed: %s", page_num+1, quad_name, exc)
-
-            # --- Strategy C: OCR on full label quadrant (fallback) -----
-            if not oid4 and _ocr_engine is not None:
-                try:
-                    pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), clip=clip)
-                    img = PILImage.open(io.BytesIO(pix.tobytes("png")))
-                    
-                    result, _ = _ocr_engine(_np_mod.array(img))
-                    if result:
-                        ocr_text = " ".join(line[1] for line in result)
-                        oid4 = _find_oid4(ocr_text)
-                        if oid4:
-                            _m1_log.info("P%d %s: OCR-full match -> %s",
-                                         page_num+1, quad_name, oid4)
-                        else:
-                            _m1_log.info("P%d %s: OCR-full NO match. Text: %.150s",
-                                             page_num+1, quad_name, ocr_text)
-                    else:
-                        _m1_log.info("P%d %s: OCR returned no results", page_num+1, quad_name)
-                except Exception as exc:
-                    _m1_log.warning("P%d %s: OCR-full failed: %s", page_num+1, quad_name, exc)
 
             if not oid4:
                 _m1_log.info("P%d %s: UNMATCHED", page_num+1, quad_name)
@@ -434,34 +504,15 @@ def _number_shipping_labels(output_folder: Path,
             matched_oids.add(oid4)
             serial_text = f"[{oid_to_serial[oid4]}]."
 
-            # --- Place serial number at bottom-right of label quadrant -
-            # ATSPL is at the very bottom-right of each label.
-            # Place serial number just above it, near the right edge.
-            x = clip.x1 - 45        # near right edge of label quadrant
-            y = clip.y1 - 35        # just above bottom edge (above ATSPL)
+            label_scan_worker.stamp_quadrant(page,clip,serial_text)
 
-            # Also try text search for ATSPL (works if text layer exists)
-            atspl_hits = page.search_for("ATSPL", clip=clip)
-            if atspl_hits:
-                ar = atspl_hits[0]
-                x = ar.x0
-                y = ar.y0 - 12
-
-            # Draw white background + red serial number
-            serial_fs = 14
-            tw = fitz.get_text_length(serial_text, fontname="helv",
-                                      fontsize=serial_fs)
-            bg = fitz.Rect(x - 2, y - serial_fs - 1, x + tw + 3, y + 3)
-            page.draw_rect(bg, color=None, fill=(1, 1, 1))
-            page.insert_text((x, y), serial_text,
-                             fontsize=serial_fs, fontname="helv",
-                             color=(0, 0, 0))
+         
             labeled_count += 1
             _m1_log.info("P%d %s: stamped '%s' for order %s",
                          page_num+1, quad_name, serial_text, oid4)
 
         if q:
-            pct = 40 + int((page_num + 1) / total_pages * 8)
+            pct = 48 if parallel_scan else 40 + int((page_num+1) / total_pages * 8)
             _emit(q, stage="labels", pct=pct,
                       detail=f"Labels: page {page_num+1}/{total_pages} "
                              f"({labeled_count} numbered)")

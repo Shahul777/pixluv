@@ -802,9 +802,9 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
         page_text = page.inner_text("body")
         # Pattern: "SEND PHOTOS WITHIN 1 HOUR: <number>"
         wa_match = re.search(
-            r"SEND\s+PHOTOS\s+WITHIN\s+1\s+HOUR[:\s]*(\d{7,15})",
-            page_text, re.IGNORECASE
-        )
+    r"(?:SEND\s+PHOTOS\s+WITHIN\s+1\s+HOUR|we\s+can\s+contact\s+you\s+easily)[:\s]*(\d{7,15})?",
+    page_text, re.IGNORECASE
+)
         if wa_match:
             wa_number = wa_match.group(1).strip()
             
@@ -1414,7 +1414,22 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
                 # Folder name: name-orderID4-whatsappNumber-includedComponent
                 safe_name = re.sub(r'[<>:"/\\|?*]', '', buyer_name).strip()
                 safe_component = re.sub(r'[<>:"/\\|?*]', '', inc_component).strip()
-                wa_folder_name = f"{safe_name}-{order_id_4}-{wa_number}-{safe_component}"
+
+
+                wa_variant = next(
+                    (it.get("variant") for it in items if it.get("variant", "4x3") != "4x3"),
+                         None) or scan_variant
+                if not wa_variant:
+                    wa_variant = _detect_variant_from_title(
+                  " ".join(it.get("title", "") for it in items + scan_items))
+                wa_suffix = wa_variant if wa_variant and wa_variant != "4x3" else ""
+                wa_folder_name = "-".join(
+                    p for p in (safe_name, order_id_4, wa_number, safe_component, wa_suffix) if p)
+
+
+
+
+                # wa_folder_name = f"{safe_name}-{order_id_4}-{wa_number}-{safe_component}"
                 wa_folder = wa_base / wa_folder_name
                 wa_folder.mkdir(parents=True, exist_ok=True)
                 downloaded += 1
