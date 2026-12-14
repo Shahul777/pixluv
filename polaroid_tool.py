@@ -1482,6 +1482,129 @@ def sort_variants():
 _RESET_FIXED_FOLDERS = ["3x2", "magnet", "ship-1-1-image",
                         "ship-3-3-image", "ship-4-6-image"]
 
+
+EMPTY_ORDER_FILENAME = "emptyOrder.txt"
+
+# OS junk files that don't count as order content
+_IGNORED_FILES = {"thumbs.db", "desktop.ini", ".ds_store"}
+
+
+def _is_empty_order_dir(folder: Path) -> bool:
+    """True when the folder (including subfolders) holds no real files."""
+    for p in folder.rglob("*"):
+        if p.is_file() and p.name.lower() not in _IGNORED_FILES:
+            return False
+    return True
+
+
+def _report_rows_for_folder(index: dict, folder_name: str) -> list[dict]:
+    """Report rows whose 4-digit order code AND buyer name match the folder.
+
+    Exact (normalised) buyer-name matches win; otherwise a prefix match is
+    accepted, e.g. folder 'shahul-1234' vs buyer 'Shahul M'.
+    """
+    digits = _extract_order_id(folder_name)
+    folder_buyer = _norm_name(_extract_name_part(folder_name) or "")
+    if not digits or not folder_buyer:
+        return []
+    candidates = index.get(digits) or []
+    exact = [c for c in candidates if _norm_name(c.get("buyer_name")) == folder_buyer]
+    if exact:
+        return exact
+    return [c for c in candidates
+            if (rb := _norm_name(c.get("buyer_name")))
+            and (rb.startswith(folder_buyer) or folder_buyer.startswith(rb))]
+
+
+def _format_report_row(entry: dict) -> str:
+    fields = [entry.get("order_id", ""), entry.get("buyer_name", ""),
+              entry.get("quantity", "")]
+    if entry.get("product"):
+        fields.append(entry["product"])
+    if entry.get("date"):
+        fields.append(entry["date"])
+    return " | ".join(fields)
+
+
+@polaroid_bp.route("/polaroid/filter-empty-orders", methods=["POST"])
+def filter_empty_orders():
+    """Find empty order folders in the selected ship folder and write their
+    FlipkartReport.txt rows (matched by 4-digit order code + buyer name)
+    to emptyOrder.txt inside the ship folder."""
+    data = request.get_json(silent=True) or {}
+    ship_folder = (data.get("ship_folder") or "").strip()
+    if not ship_folder:
+        return jsonify({"error": "ship_folder is required."}), 400
+
+    ship = Path(os.path.normpath(ship_folder))
+    if not ship.is_dir():
+        return jsonify({"error": f"Folder not found: {ship_folder}"}), 400
+
+    report_found = any((f / FLIPKART_REPORT_FILENAME).is_file()
+                       for f in (ship, ship.parent))
+    index = _flipkart_report_index(ship)
+
+    try:
+        order_dirs = natsorted(
+            [d for d in ship.iterdir()
+             if d.is_dir() and _extract_order_id(d.name)],
+            key=lambda p: p.name.lower())
+    except OSError as exc:
+        return jsonify({"error": f"Cannot read folder: {exc}"}), 400
+
+    matched: list[dict] = []
+    not_found: list[str] = []
+    for d in order_dirs:
+        try:
+            if not _is_empty_order_dir(d):
+                continue
+        except OSError:
+            continue
+        rows = _report_rows_for_folder(index, d.name)
+        if rows:
+            for r in rows:
+                matched.append({"folder": d.name, "row": _format_report_row(r),
+                                "order_id": r.get("order_id", ""),
+                                "buyer_name": r.get("buyer_name", "")})
+        else:
+            not_found.append(d.name)
+
+    empty_count = len({m["folder"] for m in matched}) + len(not_found)
+    out_path = ship / EMPTY_ORDER_FILENAME
+    lines = [
+        "# Empty Order Report",
+        f"# Ship folder: {ship}",
+        f"# Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        "# Format: OrderID | BuyerName | Quantity | Product | ProcessedDate",
+        f"# {'=' * 60}",
+    ]
+    lines += [m["row"] for m in matched]
+    if not_found:
+        lines.append("")
+        lines.append(f"# Empty folders NOT found in {FLIPKART_REPORT_FILENAME}:")
+        lines += [f"#   {name}" for name in not_found]
+    lines += ["", f"# {'=' * 60}", f"Total empty orders: {empty_count}"]
+
+    try:
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError as exc:
+        return jsonify({"error": f"Cannot write {EMPTY_ORDER_FILENAME}: {exc}"}), 500
+
+    log_activity("polaroid", "filter_empty_orders", json.dumps({
+        "ship_folder": str(ship), "empty": empty_count,
+        "matched": len(matched), "not_found": len(not_found),
+    }))
+
+    return jsonify({
+        "ok": True,
+        "file": str(out_path),
+        "report_found": report_found,
+        "empty_count": empty_count,
+        "matched": matched,
+        "not_found": not_found,
+    })
+
+
 def _send_to_recycle_bin(paths: list[Path]) -> None:
     """Move paths to the Windows Recycle Bin via SHFileOperationW."""
     if not paths:

@@ -1229,6 +1229,26 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
             <div>
                 <button id="m1RunBtn" class="btn btn-success" disabled>&#9654; Run</button>
             </div>
+
+
+
+            <div>
+      <button id="m1WtBtn" class="btn btn-outline" disabled
+        style="padding:10px 16px; background:rgba(64,156,255,0.1);
+              border-color:rgba(64,156,255,0.4); color:#60a5fa;"
+        title="Split the combined PDFs already in the label folder
+         (below 3 GB each) and send them to penprintstk@gmail.com via WeTransfer">&#9729;
+         Process WeTransfer for Existing PDFs</button>
+      </div>
+    </div>
+
+    <!-- WeTransfer upload progress / result -->
+    <div id="m1WtPanel" style="display:none; margin:14px 0; padding:14px; border-radius:10px;
+      background:rgba(64,156,255,0.05); border:1px solid rgba(64,156,255,0.25);
+      font-size:.82rem; color:#ddd;">
+      <div style="font-weight:600; color:#60a5fa; margin-bottom:4px;">&#9729; WeTransfer &rarr; penprintstk@gmail.com</div>
+      <div id="m1WtStatus"></div>
+      <div id="m1WtLog" style="margin-top:8px; max-height:260px; overflow:auto;"></div>
         </div>
         <div class="progress-section" id="m1Progress">
             <div class="stage-timeline" id="m1Stages">
@@ -2061,6 +2081,21 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
            border-color: rgba(251,191,36,0.4); color: #fbbf24;"
     title="Move 3x2 / 4x6 / magnet order folders into base-folder categories and letter-rename images">&#128194; Sort Variants</button>
 </div>
+
+
+<div>
+  <button id="m5EmptyBtn" class="btn btn-outline" disabled
+    style="padding:10px 16px; background:rgba(248,113,113,0.1);
+              border-color:rgba(248,113,113,0.4); color:#f87171;"
+    title="Find empty order folders and write their FlipkartReport.txt rows to emptyOrder.txt">&#128237; Filter Empty Orders</button>
+</div>
+
+<div>
+  <button id="m5TicketBtn" class="btn btn-outline" disabled
+    style="padding:10px 16px; background:rgba(248,113,113,0.1);
+              border-color:rgba(40,116,240,0.4); color:#5b9bff;"
+    title="Find empty order folders and write their FlipkartReport.txt rows to emptyOrder.txt">&#128237; Raise FK TCKT</button>
+</div>
     <!-- <div>
             <button id="m5WaBtn" class="btn btn-outline"
             style="padding:10px 16px; background: rgba(37,211,102,0.1); border-color: rgba(37,211,102,0.4);
@@ -2095,8 +2130,15 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
 <div id="m5SortResult" style="display:none; margin:14px 0; padding:14px; border-radius:10px;
      background: rgba(251,191,36,0.05); border:1px solid rgba(251,191,36,0.2);
      font-size:.82rem; color: #ddd;"></div>
-
-
+<div id="m5EmptyResult" style="display:none; margin:14px 0; padding:14px; border-radius:10px;
+     background: rgba(251,191,36,0.05); border:1px solid rgba(251,191,36,0.2);
+     font-size:.82rem; color: #ddd;"></div>
+<div id="m5TicketResult" style="display:none; margin:14px 0; padding:14px; border-radius:10px;
+     background: rgba(251,191,36,0.05); border:1px solid rgba(40,116,240,0.25);
+     font-size:.82rem; color: #ddd;">
+     <div id ="m5TicketStatus" style="font-weight:600; color:#60a5fa;" ></div>
+         <div id ="m5TicketLog" style="margin-top: 8px; max-height: 260px; overflow:auto;" ></div>
+    </div>
     <div class="progress-section" id="m5ExtProgress">
         <div class="stage-timeline" id="m5ExtStages">
             <span class="stage-chip" data-stage="scan">Scan</span>
@@ -2799,6 +2841,13 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
     const $count     = document.getElementById('m1Count');
     const $alert     = document.getElementById('m1Alert');
     const $alertTx   = document.getElementById('m1AlertText');
+    const $wtBtn      = document.getElementById('m1WtBtn');
+const $wtPanel    = document.getElementById('m1WtPanel');
+const $wtStatus   = document.getElementById('m1WtStatus');
+const $wtLog      = document.getElementById('m1WtLog');
+const WT_BTN_HTML = '&#9729; Process WeTransfer for Existing PDFs';
+let wtTaskId = null;
+let wtES = null;
 
     let completedStages = new Set();
 
@@ -2833,6 +2882,7 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
         $outputSel.innerHTML = '<option value="">Loading...</option>';
         $refresh.disabled = true;
         $btn.disabled = true;
+        if (!wtTaskId) $wtBtn.disabled = true;
 
         fetch('/module1/output-folders').then(r => r.json()).then(data => {
             if (data.error) {
@@ -2859,6 +2909,7 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
 
     $outputSel.addEventListener('change', function () {
         $btn.disabled = !$outputSel.value;
+        if (!wtTaskId) $wtBtn.disabled = !$outputSel.value;
     });
     function showAlert(type, msg) {
         $alert.className = 'alert alert-' + type + ' visible';
@@ -2920,7 +2971,131 @@ function enableControls() {
         $btn.disabled = !$outputSel.value;
         $outputSel.disabled = false;
         $refresh.disabled = false;
+
+        if(!wtTaskId) $wtBtn.disabled = !$outputSel.value;
     }
+
+
+    function askWeTransfer() {
+  return new Promise(function (resolve) {
+    const ov = document.createElement('div');
+    ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9999;' +
+                       'display:flex;align-items:center;justify-content:center;';
+    ov.innerHTML =
+      '<div style="background:#1e1e2e;border:1px solid rgba(255,255,255,.15);border-radius:12px;' +
+      'padding:22px 24px;max-width:480px;color:#ddd;font-size:.9rem;">' +
+      '<h4 style="margin:0 0 10px;color:#fff;">After Combine &amp; Report&hellip;</h4>' +
+      '<p style="margin:0 0 18px;line-height:1.5;">Run the <strong>WeTransfer module</strong>? ' +
+      'The combined PDFs will be split into parts below 3&nbsp;GB and sent to ' +
+      '<strong>penprintstk@gmail.com</strong> (one browser window per part).</p>' +
+      '<div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;">' +
+      '<button type="button" class="btn btn-outline" data-choice="cancel">Cancel</button>' +
+      '<button type="button" class="btn btn-outline" data-choice="stop">Stop after Combine &amp; Report</button>' +
+      '<button type="button" class="btn btn-success" data-choice="wetransfer">Run WeTransfer Module</button>' +
+      '</div></div>';
+    ov.addEventListener('click', function (e) {
+      const choice = e.target.getAttribute('data-choice');
+      if (!choice && e.target !== ov) return;
+      document.body.removeChild(ov);
+      resolve(choice === 'wetransfer' || choice === 'stop' ? choice : null);
+    });
+    document.body.appendChild(ov);
+  });
+}
+
+function wtLogLine(html) {
+  $wtLog.insertAdjacentHTML('beforeend', '<div>' + html + '</div>');
+  $wtLog.scrollTop = $wtLog.scrollHeight;
+}
+
+function wtFinished() {
+  if (wtES) { wtES.close(); wtES = null; }
+  wtTaskId = null;
+  $wtBtn.innerHTML = WT_BTN_HTML;
+  $wtBtn.disabled = !$outputSel.value;
+}
+
+function wtShowError(msg) {
+  $wtPanel.style.display = 'block';
+  $wtStatus.innerHTML = '<span style="color:#f87171;">Error: ' + escHtml(msg) + '</span>';
+}
+
+const WT_STATUS_ICON = {
+  split: '<span style="color:#fbbf24;">&#9986;</span>',
+  uploading: '<span style="color:#4ade80;">&#10004;</span>',
+  needs_action: '<span style="color:#fbbf24;">&#9888;</span>',
+  failed: '<span style="color:#f87171;">&#10008;</span>',
+};
+
+function subscribeWt(taskId) {
+  wtTaskId = taskId;
+  $wtPanel.style.display = 'block';
+  $wtStatus.textContent = 'Starting...';
+  $wtLog.innerHTML = '';
+  $wtBtn.disabled = false;
+  $wtBtn.innerHTML = '&#9632; Stop WeTransfer';
+
+  wtES = new EventSource('/wetransfer/progress/' + encodeURIComponent(taskId));
+  wtES.onmessage = function (ev) {
+    const m = JSON.parse(ev.data);
+    if (m.error) {
+      $wtStatus.innerHTML = '<span style="color:#f87171;">Error: ' + escHtml(m.error) + '</span>';
+    } else if (m.detail) {
+      $wtStatus.textContent = (m.pct != null ? m.pct + '% – ' : '') + m.detail;
+    }
+    if (m.warning) {
+      wtLogLine('<span style="color:#fbbf24;">&#9888; ' + escHtml(m.warning) + '</span>');
+    }
+    if (m.part) {
+      const p = m.part;
+      const label = p.status === 'split' ? 'ready (' + escHtml(p.size) + ')'
+                                       : escHtml(p.note || p.status);
+      wtLogLine((WT_STATUS_ICON[p.status] || '') + ' <span class="code-name">' +
+                escHtml(p.file) + '</span> ' + label);
+    }
+    if (m.done) {
+      const r = m.result;
+      if (r) {
+        $wtStatus.innerHTML = (m.stage === 'stopped' ? 'Stopped. ' : '') +
+          'Transfers started: <strong style="color:#4ade80;">' + r.sent + '</strong> &middot; ' +
+          'Failed: <strong style="color:#f87171;">' + r.failed + '</strong>' +
+          '<br>Keep the WeTransfer windows open until every upload finishes.';
+      }
+      wtFinished();
+    }
+  };
+  wtES.onerror = function () {
+    $wtStatus.innerHTML = '<span style="color:#f87171;">Lost connection to WeTransfer progress.</span>';
+    wtFinished();
+  };
+}
+
+$wtBtn.addEventListener('click', function () {
+  if (wtTaskId) {
+    $wtBtn.disabled = true;
+    $wtBtn.textContent = 'Stopping...';
+    fetch('/wetransfer/stop/' + encodeURIComponent(wtTaskId), { method: 'POST' });
+    return;
+  }
+  const folder = $outputSel.value;
+  if (!folder) { showAlert('danger', 'Please select an output folder.'); return; }
+  if (!confirm('Split the combined PDFs in this output folder\'s label folder (parts below 3 GB) ' +
+               'and send them to penprintstk@gmail.com via WeTransfer?')) return;
+
+  $wtBtn.disabled = true;
+  fetch('/wetransfer/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ folder_path: folder }),
+  })
+  .then(r => r.json())
+  .then(data => {
+    if (data.error) { wtShowError(data.error); wtFinished(); return; }
+    subscribeWt(data.task_id);
+  })
+  .catch(err => { wtShowError('Request failed: ' + err.message); wtFinished(); });
+});
+
 
     $btn.addEventListener('click', function () {
         const folder = $outputSel.value;
@@ -2929,19 +3104,29 @@ function enableControls() {
             return;
         }
 
+
+        askWeTransfer().then(function (choice) {
+    if (choice) startRun(folder,  choice === 'wetransfer');
+  });
+});
+
+function startRun(folder,  runWeTransfer) {
+
         resetUI();
         $btn.disabled = true;
         $outputSel.disabled = true;
         $refresh.disabled = true;
+        if(!wtTaskId) $wtBtn.disabled = true;
         $pill.className = 'status-pill pill-running';
         $pill.innerHTML = '&#9679; Running';
         $progress.classList.add('visible');
 
-        fetch('/module1/start', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ folder_path: folder }),
-        })
+     fetch('/module1/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ folder_path: folder, 
+                           run_wetransfer: runWeTransfer }),
+  })
         .then(r => r.json())
         .then(data => {
             if (data.error) {
@@ -2957,8 +3142,7 @@ function enableControls() {
             showAlert('danger', 'Request failed: ' + err.message);
             enableControls();
         });
-        });
-
+      }
     function subscribeSSE(taskId) {
         const es = new EventSource('/module1/progress/' + encodeURIComponent(taskId));
 
@@ -3030,6 +3214,13 @@ function enableControls() {
                             '</tr>'
                         ).join('');
                         $table.classList.add('visible');
+                    }
+
+
+                    if(r.wetransfer_task_id){
+                      subscribeWt(r.wetransfer_task_id);
+                    } else if (r.wetransfer_error){
+                      wtShowError(r.wetransfer_error);
                     }
                 }
 
@@ -3657,6 +3848,153 @@ $sortBtn.addEventListener('click', function () {
     });
 });
 
+/* — Filter Empty Orders → emptyOrder.txt — */
+var $emptyBtn    = document.getElementById('m5EmptyBtn');
+var $emptyResult = document.getElementById('m5EmptyResult');
+
+$emptyBtn.addEventListener('click', function () {
+  var shipFolder = $ship.value;
+  if (!shipFolder) { alert('Select a ship folder first.'); return; }
+
+  $emptyBtn.disabled = true;
+  $emptyBtn.textContent = 'Checking…';
+  $emptyResult.style.display = 'none';
+
+  fetch('/polaroid/filter-empty-orders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ship_folder: shipFolder }),
+  })
+  .then(function (r) { return r.json(); })
+  .then(function (d) {
+    $emptyResult.style.display = 'block';
+    if (d.error) {
+      $emptyResult.innerHTML = '<span style="color:#f87171;">Error: ' + escH5(d.error) + '</span>';
+      return;
+    }
+    var html = '<strong style="color:#f87171;">Total empty orders: ' + d.empty_count + '</strong>' +
+               '<br>Saved to <span class="code-name">' + escH5(d.file) + '</span>';
+    if (!d.report_found) {
+      html += '<br><span style="color:#fbbf24;">&#9888; FlipkartReport.txt not found in the ship folder or its parent.</span>';
+    }
+    if (d.matched.length) {
+      html += '<br><br>' + d.matched.map(function (m) {
+        return '<span class="code-name">' + escH5(m.folder) + '</span> &rarr; ' + escH5(m.row);
+      }).join('<br>');
+    }
+    if (d.not_found.length) {
+      html += '<br><br><span style="color:#fbbf24;">Not found in FlipkartReport.txt: ' +
+              d.not_found.map(escH5).join(', ') + '</span>';
+    }
+    $emptyResult.innerHTML = html;
+  })
+  .catch(function (e) {
+    $emptyResult.style.display = 'block';
+    $emptyResult.innerHTML = '<span style="color:#f87171;">Request failed: ' + escH5(e.message) + '</span>';
+  })
+  .finally(function () {
+    $emptyBtn.disabled = !$ship.value;
+    $emptyBtn.innerHTML = '&#128237; Filter Empty Orders';
+  });
+});
+
+
+
+/* — Raise Flipkart Tickets for orders in emptyOrder.txt — */
+var $ticketBtn    = document.getElementById('m5TicketBtn');
+var $ticketResult = document.getElementById('m5TicketResult');
+var $ticketStatus = document.getElementById('m5TicketStatus');
+var $ticketLog    = document.getElementById('m5TicketLog');
+var ticketTaskId  = null;
+var ticketES      = null;
+var TICKET_BTN_HTML = '&#127915; Raise FK Tickets';
+
+function ticketLogLine(html) {
+  $ticketLog.insertAdjacentHTML('beforeend', '<div>' + html + '</div>');
+  $ticketLog.scrollTop = $ticketLog.scrollHeight;
+}
+
+function ticketFinished() {
+  if (ticketES) { ticketES.close(); ticketES = null; }
+  ticketTaskId = null;
+  $ticketBtn.innerHTML = TICKET_BTN_HTML;
+  $ticketBtn.disabled = !$ship.value;
+}
+
+$ticketBtn.addEventListener('click', function () {
+  if (ticketTaskId) {
+    $ticketBtn.disabled = true;
+    $ticketBtn.textContent = 'Stopping…';
+    fetch('/flipkart-ticket/stop/' + encodeURIComponent(ticketTaskId), { method: 'POST' });
+    return;
+  }
+  var shipFolder = $ship.value;
+  if (!shipFolder) { alert('Select a ship folder first.'); return; }
+  if (!confirm('Raise a Flipkart Seller Hub ticket for every order in emptyOrder.txt of this ship folder?\n\n' +
+               'Orders already listed in ticketRaised.txt are skipped.')) return;
+
+  $ticketBtn.disabled = true;
+  $ticketResult.style.display = 'block';
+  $ticketStatus.textContent = 'Starting…';
+  $ticketLog.innerHTML = '';
+
+  fetch('/flipkart-ticket/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ship_folder: shipFolder }),
+  })
+  .then(function (r) { return r.json(); })
+  .then(function (d) {
+    if (d.error) {
+      $ticketStatus.innerHTML = '<span style="color:#f87171;">Error: ' + escH5(d.error) + '</span>';
+      ticketFinished();
+      return;
+    }
+    ticketTaskId = d.task_id;
+    $ticketBtn.disabled = false;
+    $ticketBtn.innerHTML = '&#9632; Stop Tickets';
+    $ticketStatus.textContent = d.order_count + ' order(s) in emptyOrder.txt, ' +
+                                d.pending + ' to raise…';
+
+    ticketES = new EventSource('/flipkart-ticket/progress/' + encodeURIComponent(d.task_id));
+    ticketES.onmessage = function (ev) {
+      var m = JSON.parse(ev.data);
+      if (m.error) {
+        $ticketStatus.innerHTML = '<span style="color:#f87171;">Error: ' + escH5(m.error) + '</span>';
+      } else if (m.detail) {
+        $ticketStatus.textContent = (m.pct != null ? m.pct + '% — ' : '') + m.detail;
+      }
+      if (m.order) {
+        var o = m.order;
+        ticketLogLine(o.status === 'raised'
+          ? '<span style="color:#4ade80;">&#10004;</span> <span class="code-name">' + escH5(o.order_id) +
+            '</span> ticket raised' + (o.ticket_id ? ' — ' + escH5(o.ticket_id) : '')
+          : '<span style="color:#f87171;">&#10008;</span> <span class="code-name">' + escH5(o.order_id) +
+            '</span> ' + escH5(o.reason || 'failed'));
+      }
+      if (m.done) {
+        var r = m.result;
+        if (r) {
+          $ticketStatus.innerHTML = (m.stage === 'stopped' ? 'Stopped. ' : 'Done. ') +
+            'Raised: <strong style="color:#4ade80;">' + r.raised + '</strong> &middot; ' +
+            'Failed: <strong style="color:#f87171;">' + r.failed + '</strong> &middot; ' +
+            'Skipped (already raised): <strong>' + r.skipped + '</strong>' +
+            (r.file ? '<br>Log: <span class="code-name">' + escH5(r.file) + '</span>' : '');
+        }
+        ticketFinished();
+      }
+    };
+    ticketES.onerror = function () {
+      $ticketStatus.innerHTML = '<span style="color:#f87171;">Lost connection to progress stream.</span>';
+      ticketFinished();
+    };
+  })
+  .catch(function (e) {
+    $ticketStatus.innerHTML = '<span style="color:#f87171;">Request failed: ' + escH5(e.message) + '</span>';
+    ticketFinished();
+  });
+});
+
 /* — Reset Base Folder (danger) — */
 var $resetBtn        = document.getElementById('m5ResetBaseBtn');
 var $resetModal      = document.getElementById('m5ResetModal');
@@ -3801,6 +4139,8 @@ $waGoBtn.addEventListener('click', function () {
 
     $extractBtn.disabled = true;
 $sortBtn.disabled = true;
+$emptyBtn.disabled = true;
+if(!ticketTaskId) $ticketBtn.disabled = true;
 var gb0 = document.getElementById('m5GalleryBtn');
 if (gb0) gb0.disabled = true;
 
@@ -3836,6 +4176,8 @@ if (gb0) gb0.disabled = true;
     $runBtn.disabled = !this.value;
     $extractBtn.disabled = !this.value;
     $sortBtn.disabled = !this.value;
+    $emptyBtn.disabled = !this.value;
+    if(!ticketTaskId) $ticketBtn.disabled = !this.value;
     var gb = document.getElementById('m5GalleryBtn');
     if (gb) gb.disabled = !this.value;
   });
@@ -3984,6 +4326,7 @@ if (d.done || (d.stage === 'done')) {
 function enableControls() {
     $runBtn.disabled = !$ship.value;
     $extractBtn.disabled = !$ship.value;
+    $emptyBtn.disabled = !$ship.value;
     var gb = document.getElementById('m5GalleryBtn');
     if (gb) gb.disabled = !$ship.value;
     $ship.disabled = false;

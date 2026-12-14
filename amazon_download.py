@@ -830,8 +830,23 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
         "items": items,
         "whatsapp": whatsapp_info,
     }
+
+
+def _save_deferred_downloads(deferred: list) -> None:
+    """Save downloads queued by _download_zip_for_item(deferred=...).
+    Must run on the thread that owns their browser, before it closes."""
+    for dl, folder, oid, oiid in deferred:
+        try:
+            filename = dl.suggested_filename or f"{oid}_{oiid}.zip"
+            dl.save_as(str(folder / filename))
+            log.info("Download saved: %s → %s", filename, folder)
+        except Exception as ex:
+            log.error("Background save failed for %s: %s", oid, ex)
+    deferred.clear()
 def _download_zip_for_item(page, order_id: str, order_item_id: str,
-                           dest_folder: Path, q: queue.Queue, wait: bool = False) -> bool:
+                           dest_folder: Path, q: queue.Queue,
+                           wait: bool = False,
+                           deferred: list | None = None) -> bool:
     """Navigate to the Customisation Information page and download the zip.
     
     Returns True on success.
@@ -899,7 +914,11 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
             
         download = download_info.value
 
-        if wait:
+
+        if deferred is not None:
+            deferred.append((download, dest_folder, order_id, order_item_id))
+            log.info("Download started for order %s, saving after this tab's batch", order_id)
+        elif wait:
             _save_download(download, dest_folder, order_id, order_item_id)
             log.info("Download completed (sync) for order %s", order_id)
         else:
@@ -925,10 +944,10 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
                 with page.expect_download(timeout=30000) as download_info:
                     zip_links.first.click()
                 download = download_info.value
-
-
-
-                if wait:
+                if deferred is not None:
+                    deferred.append((download, dest_folder, order_id, order_item_id))
+                    log.info("Fallback download started: %s", order_id)
+                elif wait:
                     _save_download(download, dest_folder, order_id, order_item_id)
                     log.info("Fallback download completed (sync): %s", order_id)
                 else:
@@ -1181,8 +1200,413 @@ def _get_order_detail_note(folder_name: str, results: list[dict]) -> str:
     return ""
 
 
-# --- Main Processing Thread ---------------------------------------------------
-# --- Main Processing Thread ---------------------------------------------------
+# ── Per-order processing (shared by sequential and parallel runs) ──────────
+
+def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
+                   base_folder: Path, q: queue.Queue, task_id: str,
+                   wait_download: bool, deferred: list | None = None) -> dict:
+    """Process one order on `page` (details → WhatsApp folder or zip downloads).
+    Returns {stopped, results, downloaded, errors, processed} for this order."""
+    out = {"stopped": False, "results": [], "downloaded": 0,
+           "errors": 0, "processed": 0}
+    results = out["results"]
+
+    order_id = order["order_id"]
+    order_id_4 = order["order_id_4"]
+    order_t0 = time.perf_counter()
+
+    _emit(q, stage="process", pct=pct,
+          detail=f"Processing order {oi+1}/{total_orders}: {order_id}",
+          done=False, order_index=oi, order_total=total_orders,
+          order_id=order_id)
+
+    # Navigate to order detail to get name and items
+    details = _get_order_details(page, order_id, q)
+
+    if not details or not details.get("name"):
+        log.warning("Could not get details for order %s", order_id)
+        _emit(q, stage="process", pct=pct,
+              detail=f"⚠ Could not get details for {order_id}, skipping",
+              done=False)
+        out["errors"] += 1
+        results.append({
+            "order_id": order_id,
+            "status": "error",
+            "reason": "Could not extract order details",
+        })
+        return out
+
+    buyer_name = details["name"]
+    items = details["items"]
+
+    # If detail page items all default to 4x3 but the scan detected
+    # a specific variant from the orders list page, use the scan's variant.
+    # The scan reads the product title directly from the table row which is reliable.
+    scan_variant = None
+    scan_items = order.get("items", [])
+    if scan_items:
+        for si in scan_items:
+            sv = si.get("variant", "4x3")
+            if sv != "4x3":
+                scan_variant = sv
+                break
+
+    if scan_variant and items:
+        # Check if all detail items are 4x3 (likely failed to detect)
+        all_default = all(it.get("variant", "4x3") == "4x3" for it in items)
+        if all_default:
+            log.info("  Using scan variant '%s' (detail page defaulted to 4x3)", scan_variant)
+            for it in items:
+                it["variant"] = scan_variant
+                # Also update title from scan if detail title is generic
+                if scan_items[0].get("title"):
+                    it["title"] = scan_items[0]["title"]
+
+    wa_info = details.get("whatsapp")
+    variants_str = ", ".join(it.get("variant", "?") for it in items) or "?"
+    wa_tag = " [WHATSAPP]" if wa_info else ""
+    log.info("ORDER %d/%d: %s  (%s, %s, %s)%s",
+             oi + 1, total_orders, order_id, buyer_name, variants_str,
+             order.get("ship_day", "?"), wa_tag)
+
+    # --- Handle WhatsApp orders ---
+    wa_info = details.get("whatsapp")
+    if wa_info:
+        wa_number = wa_info["whatsapp_number"]
+        inc_component = wa_info["included_component"]
+
+        # Create WhatsApp folder inside base_folder
+        wa_base = base_folder / "WhatsApp"
+        wa_base.mkdir(parents=True, exist_ok=True)
+
+        # Folder name: name-orderID4-whatsappNumber-includedComponent
+        safe_name = re.sub(r'[<>:"/\\|?*]', '', buyer_name).strip()
+        safe_component = re.sub(r'[<>:"/\\|?*]', '', inc_component).strip()
+        wa_variant = next(
+            (it.get("variant") for it in items if it.get("variant", "4x3") != "4x3"),
+            None) or scan_variant
+        if not wa_variant:
+            wa_variant = _detect_variant_from_title(
+                " ".join(it.get("title", "") for it in items + scan_items))
+        wa_suffix = wa_variant if wa_variant and wa_variant != "4x3" else ""
+        wa_folder_name = "-".join(
+            p for p in (safe_name, order_id_4, wa_number, safe_component, wa_suffix) if p)
+        wa_folder = wa_base / wa_folder_name
+        wa_folder.mkdir(parents=True, exist_ok=True)
+        out["downloaded"] += 1
+        log.info("Created WhatsApp folder: %s", wa_folder_name)
+        results.append({
+            "order_id": order_id,
+            "name": buyer_name,
+            "variant": f"WhatsApp ({inc_component})",
+            "status": "whatsapp_created",
+        })
+        _emit(q, stage="process", pct=pct,
+              detail=f"📱 WhatsApp order: created folder {wa_folder_name}",
+              done=False,
+              order={"order_id": order_id_4, "name": buyer_name,
+                     "variant": f"WA: {inc_component}", "status": "downloaded"})
+
+        # Skip zip download for WhatsApp orders
+        return out
+
+    if not items:
+        log.warning("No items found for order %s", order_id)
+        _emit(q, stage="process", pct=pct,
+              detail=f"⚠ No downloadable items for {order_id}",
+              done=False)
+        out["errors"] += 1
+        results.append({
+            "order_id": order_id,
+            "name": buyer_name,
+            "status": "error",
+            "reason": "No items found",
+        })
+        return out
+
+    # Process each item/variant
+    order_downloaded = 0
+    order_skipped = 0
+
+    for item in items:
+        if _is_stopped(task_id):
+            out["stopped"] = True
+            return out
+
+        variant = item.get("variant", "4x3")
+        order_item_id = item.get("order_item_id")
+
+        # Extract photo count from title for 3x2/3x3 variants
+        photo_count = ""
+        if variant in ("3x2", "3x3"):
+            title = item.get("title", "")
+            pc_match = re.search(r'Customised\s+(\d+)', title, re.IGNORECASE)
+            if pc_match:
+                photo_count = pc_match.group(1)
+
+        folder_name = _build_folder_name(buyer_name, order_id_4, variant, photo_count)
+
+        # Create the folder
+        target_folder = base_folder / folder_name
+        target_folder.mkdir(parents=True, exist_ok=True)
+
+        _emit(q, stage="download", pct=pct,
+              detail=f"Downloading zip for {buyer_name}-{order_id_4} ({variant})...",
+              done=False)
+
+        success = _download_zip_for_item(
+            page, order_id, order_item_id, target_folder, q,
+            wait=wait_download, deferred=deferred
+        )
+
+        if success:
+            order_downloaded += 1
+            out["downloaded"] += 1
+            log.info("Successfully downloaded for %s", folder_name)
+        else:
+            out["errors"] += 1
+            log.warning("Failed to download for %s", folder_name)
+            # Remove empty folder if download failed
+            try:
+                if target_folder.exists() and not any(target_folder.iterdir()):
+                    target_folder.rmdir()
+            except OSError:
+                # Another tab is saving into the same folder right now
+                pass
+
+    out["processed"] += 1
+    status = "done" if order_downloaded > 0 else (
+        "skipped" if order_skipped > 0 else "error"
+    )
+    results.append({
+        "order_id": order_id,
+        "name": buyer_name,
+        "variants": [it.get("variant") for it in items],
+        "items_detail": [{"variant": it.get("variant", "4x3"), "quantity": it.get("quantity", 1)} for it in items],
+        "downloaded": order_downloaded,
+        "skipped": order_skipped,
+        "status": status,
+    })
+
+    _emit(q, stage="process", pct=pct,
+          detail=f"✓ {buyer_name}-{order_id_4}: "
+                 f"{order_downloaded} downloaded, {order_skipped} skipped",
+          done=False)
+
+    order_elapsed = round(time.perf_counter() - order_t0, 1)
+    log.info("DONE %d/%d: %s  (%s, %s) → %s  [%.1fs]",
+             oi + 1, total_orders, order_id, buyer_name, variants_str,
+             status, order_elapsed)
+    return out
+
+
+# ── Parallel tabs ───────────────────────────────────────────────────────────
+# Playwright's sync API is bound to the thread that started it, so every
+# extra tab runs in its own thread with its own Playwright + browser window,
+# logged in with the main browser's cookies (storage_state).  The main
+# logged-in tab works through the same order queue alongside them.
+# Override the tab count with the AMAZON_DL_TABS environment variable.
+_MAX_PARALLEL_TABS = max(1, int(os.environ.get("AMAZON_DL_TABS", "6") or 6))
+_TAB_LAUNCH_STAGGER_SEC = 0.7
+
+
+def _parallel_tab_count(total_orders: int) -> int:
+    if total_orders < 2:
+        return 1
+    cpu = os.cpu_count() or 2
+    return max(1, min(total_orders, _MAX_PARALLEL_TABS, max(1, cpu // 2)))
+
+
+def _process_orders_parallel(context, main_page, orders: list[dict],
+                             slots: list, n_tabs: int, base_folder: Path,
+                             q: queue.Queue, task_id: str) -> bool:
+    """Process `orders` across `n_tabs` tabs (the main page + extra browser
+    windows).  Fills slots[oi] with each order's outcome.  Returns False if
+    the user stopped the run.  Unexpected errors on the main tab propagate
+    exactly like the sequential loop."""
+    total = len(orders)
+    order_q: queue.Queue = queue.Queue()
+    for oi, order in enumerate(orders):
+        order_q.put((oi, order))
+    # Orders an extra tab could not complete are retried by the main tab
+    # only, so the final outcome matches the single-tab run.
+    retry_q: queue.Queue = queue.Queue()
+    started = 0
+    started_lock = threading.Lock()
+    abort = threading.Event()
+
+    try:
+        state = context.storage_state()
+    except Exception as exc:
+        log.warning("Could not read browser session for parallel tabs: %s", exc)
+        state = None
+
+    def _pct_for_start() -> int:
+        nonlocal started
+        with started_lock:
+            pct = 12 + int((min(started, total - 1) / total) * 80)
+            started += 1
+        return pct
+
+    def _next_job():
+        try:
+            oi, order = order_q.get_nowait()
+        except queue.Empty:
+            return None
+        return oi, order, _pct_for_start()
+
+    def _next_main_job():
+        try:
+            oi, order = retry_q.get_nowait()
+        except queue.Empty:
+            return _next_job()
+        return oi, order, _pct_for_start()
+
+    def _run_main_jobs(page, deferred: list) -> None:
+        while not abort.is_set() and not _is_stopped(task_id):
+            job = _next_main_job()
+            if job is None:
+                return
+            oi, order, pct = job
+            res = _process_order(page, order, oi, total, pct, base_folder,
+                                 q, task_id, wait_download=True,
+                                 deferred=deferred)
+            if res["stopped"]:
+                return
+            slots[oi] = res
+
+    def _run_tab_jobs(idx: int, page, deferred: list) -> None:
+        fails_in_a_row = 0
+        while not abort.is_set() and not _is_stopped(task_id):
+            job = _next_job()
+            if job is None:
+                return
+            oi, order, pct = job
+            try:
+                # Zips keep downloading in the browser while this tab moves
+                # on; they are saved into their folders when the tab finishes.
+                res = _process_order(page, order, oi, total, pct, base_folder,
+                                     q, task_id, wait_download=True,
+                                     deferred=deferred)
+            except Exception as exc:
+                log.warning("Tab %d failed on %s, main tab will retry: %s",
+                            idx, order.get("order_id"), exc)
+                retry_q.put((oi, order))
+                return
+            if res["stopped"]:
+                return
+            if res["downloaded"] == 0 and res["errors"] > 0:
+                # Nothing was saved for this order here (details or download
+                # failed) - let the main tab do it exactly as before.
+                log.warning("Tab %d could not complete %s, main tab will retry",
+                            idx, order.get("order_id"))
+                retry_q.put((oi, order))
+                fails_in_a_row += 1
+                if fails_in_a_row >= 2:
+                    log.warning("Tab %d: repeated failures, closing this tab", idx)
+                    return
+                continue
+            fails_in_a_row = 0
+            slots[oi] = res
+
+    def _tab_worker(idx: int) -> None:
+        pw = browser = None
+        deferred: list = []
+        try:
+            time.sleep(idx * _TAB_LAUNCH_STAGGER_SEC)
+            if abort.is_set() or _is_stopped(task_id) or order_q.empty():
+                return
+            from playwright.sync_api import sync_playwright
+            pw = sync_playwright().start()
+            browser = pw.chromium.launch(
+                headless=False,
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    # Pages are only read for text and the download button;
+                    # skipping page images makes them load faster.  Zip
+                    # downloads are unaffected.
+                    "--blink-settings=imagesEnabled=false",
+                ],
+                ignore_default_args=["--enable-automation"],
+                channel="chromium",
+            )
+            ctx = browser.new_context(
+                storage_state=state,
+                viewport={"width": 1400, "height": 900},
+                accept_downloads=True,
+            )
+            page = ctx.new_page()
+            try:
+                page.goto(ORDERS_URL, wait_until="domcontentloaded", timeout=20000)
+                time.sleep(1)
+            except Exception as exc:
+                log.warning("Tab %d: navigation issue: %s", idx, exc)
+            # Must land on the orders page itself (not sign-in, account
+            # picker, captcha...) before this tab is trusted with orders.
+            if not _is_logged_in(page) or "orders-v3" not in page.url:
+                log.warning("Tab %d: session not accepted (%s), not used",
+                            idx, page.url)
+                return
+            log.info("Tab %d ready, taking orders", idx)
+            _run_tab_jobs(idx, page, deferred)
+        except Exception as exc:
+            log.warning("Tab %d stopped: %s", idx, exc)
+        finally:
+            if deferred:
+                log.info("Tab %d: saving %d downloaded zips", idx, len(deferred))
+                _save_deferred_downloads(deferred)
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+            if pw is not None:
+                try:
+                    pw.stop()
+                except Exception:
+                    pass
+
+    threads: list[threading.Thread] = []
+    if state is not None:
+        for idx in range(1, n_tabs):
+            t = threading.Thread(target=_tab_worker, args=(idx,),
+                                 daemon=True, name=f"amazon-tab-{idx}")
+            t.start()
+            threads.append(t)
+    log.info("Parallel download: %d orders across %d tabs",
+             total, 1 + len(threads))
+
+    main_deferred: list = []
+    try:
+        while True:
+            _run_main_jobs(main_page, main_deferred)
+            if _is_stopped(task_id):
+                return False
+            if not any(t.is_alive() for t in threads):
+                # Tabs may have handed orders back just before exiting
+                if order_q.empty() and retry_q.empty():
+                    break
+                continue
+            time.sleep(0.3)
+    except Exception:
+        abort.set()
+        raise
+    finally:
+        if main_deferred:
+            _emit(q, stage="process", pct=92,
+                  detail=f"Saving {len(main_deferred)} downloaded zips...",
+                  done=False)
+            _save_deferred_downloads(main_deferred)
+
+    # Each tab saves its own zips before its thread ends
+    for t in threads:
+        t.join()
+    return not _is_stopped(task_id)
+
+
+# ── Main Processing Thread ──────────────────────────────────────────────────
 
 def _run_download(base_folder_path: str, ship_day: str, task_id: str):
     """Main worker thread: process all unshipped orders for the given ship day."""
@@ -1194,11 +1618,14 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
     base_folder = Path(base_folder_path)
 
     try:
-        # --- Stage: Launch browser
-        _emit(q, stage="browser", pct=0, 
+        # ── Stage: Launch browser ───────────────────────────────────────────
+        _emit(q, stage="browser", pct=0,
               detail="Launching browser...", done=False)
-        
+
+        # Close any browser launched from a different thread (e.g. Launch Browser button)
         _close_browser()
+
+        # Launch fresh browser in THIS thread (Playwright is thread-bound)
         from playwright.sync_api import sync_playwright
 
         _ensure_browser_dir()
@@ -1217,14 +1644,17 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
                 channel="chromium",
             )
         except Exception as e:
-            _emit(q, stage="error", pct=0, detail="", done=True, 
+            _emit(q, stage="error", pct=0, detail="", done=True,
                   error=f"Failed to launch browser: {e}")
             return
+
+        # Store globally so status check works
         global _playwright_instance, _browser_instance, _browser_context
         with _browser_lock:
             _playwright_instance = pw
             _browser_instance = None
             _browser_context = context
+
         # Get or create a page
         pages = context.pages
         if pages:
@@ -1232,12 +1662,12 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
         else:
             page = context.new_page()
 
-        # --- Stage: Login check -----------------------------------------------
-        _emit(q, stage="login", pct=2, 
+        # ── Stage: Login check ────────────────────────────────────────────
+        _emit(q, stage="login", pct=2,
               detail="Checking login status...", done=False)
 
         if not _wait_for_login(page, q, timeout=300):
-            _emit(q, stage="error", pct=0, detail="", done=True, 
+            _emit(q, stage="error", pct=0, detail="", done=True,
                   error="Login timeout. Please log in to Seller Central and try again.")
             return
 
@@ -1245,12 +1675,12 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
             _emit(q, stage="stopped", pct=0, detail="Stopped by user.", done=True)
             return
 
-        # --- Stage: Navigate to unshipped -------------------------------------
-        _emit(q, stage="navigate", pct=5, 
+        # ── Stage: Navigate to unshipped ──────────────────────────────────
+        _emit(q, stage="navigate", pct=5,
               detail="Navigating to Unshipped orders...", done=False)
 
         if not _navigate_to_unshipped(page, q):
-            _emit(q, stage="error", pct=0, detail="", done=True, 
+            _emit(q, stage="error", pct=0, detail="", done=True,
                   error="Could not navigate to Unshipped orders page.")
             return
 
@@ -1258,46 +1688,48 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
             _emit(q, stage="stopped", pct=0, detail="Stopped by user.", done=True)
             return
 
-        # --- Stage: Scan orders -----------------------------------------------
-        _emit(q, stage="scan", pct=8, 
+        # ── Stage: Scan orders ────────────────────────────────────────────
+        _emit(q, stage="scan", pct=8,
               detail=f"Scanning orders for ship day: {ship_day}...", done=False)
 
         orders = _scrape_order_list(page, ship_day, q)
 
         if not orders:
-            _emit(q, stage="done", pct=100, done=True, 
+            _emit(q, stage="done", pct=100, done=True,
                   detail=f"No orders found for ship day '{ship_day}'.",
-                  result={"processed": 0, "skipped": 0, "downloaded": 0, 
+                  result={"processed": 0, "skipped": 0, "downloaded": 0,
                           "errors": 0, "orders": []})
             return
 
-        _emit(q, stage="scan", pct=12, 
-              detail=f"Found {len(orders)} orders for {ship_day}. Processing...", 
+        _emit(q, stage="scan", pct=12,
+              detail=f"Found {len(orders)} orders for {ship_day}. Processing...",
               done=False)
 
- 
+        # ── Early skip: check which orders already exist in the REPORT ──
+        # We track processed orders via the report file, not folder names,
+        # because user may move/merge folders after downloading.
         new_orders = []
         early_skipped = []
 
         # Parse previously processed order IDs from the report
         previously_processed = _parse_report_order_ids(base_folder)
         log.info("Report contains %d previously processed order IDs", len(previously_processed))
-# Group orders by last-4 digits to detect duplicates (for report)
+
+        # Group orders by last-4 digits to detect duplicates (for report)
         duplicate_id4 = {}
         for order in orders:
             oid4 = order["order_id_4"]
             duplicate_id4.setdefault(oid4, []).append(order)
 
-# Report duplicate last-4-digit orders
+        # Report duplicate last-4-digit orders
         dup_warnings = []
         for oid4, oid_list in duplicate_id4.items():
             if len(oid_list) > 1:
                 dup_warnings.append((oid4, [o["order_id"] for o in oid_list]))
-                log.warning(" ⚠ DUPLICATE LAST-4 '%s': %s", oid4,
-                    [o["order_id"] for o in oid_list])
- 
+                log.warning("  ⚠ DUPLICATE LAST-4 '%s': %s", oid4,
+                            [o["order_id"] for o in oid_list])
 
-# Group orders by last-4 digits to detect duplicates
+        # For each order, decide: skip (in report) or process (new)
         for order in orders:
             full_order_id = order["order_id"]
             if full_order_id in previously_processed:
@@ -1309,243 +1741,70 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
         skipped = len(early_skipped)
         if early_skipped:
             log.info("SKIPPED %d orders (already in report). %d new to process.",
-             len(early_skipped), len(new_orders))
+                     len(early_skipped), len(new_orders))
             _emit(q, stage="process", pct=14,
-          detail=f"Skipped {len(early_skipped)} existing orders. Processing {len(new_orders)} new...",
-          done=False)
+                  detail=f"Skipped {len(early_skipped)} existing orders. Processing {len(new_orders)} new...",
+                  done=False)
 
-# --- Stage: Process each NEW order -------------------------------------
+        # ── Stage: Process each NEW order ─────────────────────────────────
         total_orders = len(new_orders)
         processed = 0
-    
         downloaded = 0
         errors = 0
         results: list[dict] = []
 
-
         # Add early-skipped to results
         for o in early_skipped:
             results.append({
-        "order_id": o["order_id"],
-        "name": "?",
-        "variants": [it.get("variant", "?") for it in o.get("items", [])],
-        "status": "skipped",
-        "reason": "Already in report",
+                "order_id": o["order_id"],
+                "name": "?",
+                "variants": [it.get("variant", "?") for it in o.get("items", [])],
+                "status": "skipped",
+                "reason": "Already in report",
             })
 
-        
-        for oi, order in enumerate(new_orders):
-            if _is_stopped(task_id):
+        # Each order's outcome goes into its own slot so the final results
+        # (and the report) keep the original order regardless of which tab
+        # finished first.
+        slots: list[dict | None] = [None] * total_orders
+        n_tabs = _parallel_tab_count(total_orders)
+
+        if n_tabs <= 1:
+            for oi, order in enumerate(new_orders):
+                if _is_stopped(task_id):
+                    _emit(q, stage="stopped", pct=0, detail="Stopped by user.", done=True)
+                    return
+
+                pct = 12 + int((oi / total_orders) * 80)
+                # Download the zip (wait synchronously for the last order)
+                res = _process_order(page, order, oi, total_orders, pct,
+                                     base_folder, q, task_id,
+                                     wait_download=(oi == total_orders - 1))
+                if res["stopped"]:
+                    _emit(q, stage="stopped", pct=0,
+                          detail="Stopped by user.", done=True)
+                    return
+                slots[oi] = res
+        else:
+            _emit(q, stage="process", pct=14,
+                  detail=f"Opening {n_tabs} parallel tabs for {total_orders} orders...",
+                  done=False)
+            if not _process_orders_parallel(context, page, new_orders, slots,
+                                            n_tabs, base_folder, q, task_id):
                 _emit(q, stage="stopped", pct=0, detail="Stopped by user.", done=True)
                 return
 
-            order_id = order["order_id"]
-            order_id_4 = order["order_id_4"]
-            order_t0 = time.perf_counter()
-            pct = 12 + int((oi / total_orders) * 80)
-
-            _emit(q, stage="process", pct=pct, 
-                  detail=f"Processing order {oi+1}/{total_orders}: {order_id}", 
-                  done=False, order_index=oi, order_total=total_orders, 
-                  order_id=order_id)
-
-            # Navigate to order detail to get name and items
-            details = _get_order_details(page, order_id, q)
-           
-            if not details or not details.get("name"):
-                log.warning("Could not get details for order %s", order_id)
-                _emit(q, stage="process", pct=pct, 
-                      detail=f"⚠️ Could not get details for {order_id}, skipping", 
-                      done=False)
-                errors += 1
-                results.append({
-                    "order_id": order_id,
-                    "status": "error",
-                    "reason": "Could not extract order details",
-                })
+        for res in slots:
+            if res is None:
                 continue
-                
-            buyer_name = details["name"]
-            items = details["items"]
-            # If detail page items all default to 4x3 but the scan detected
-# a specific variant from the orders list page, use the scan's variant.
-# The scan reads the product title directly from the table row which is reliable.
-            scan_variant = None
-            scan_items = order.get("items", [])
-            if scan_items:
-                for si in scan_items:
-                    sv = si.get("variant", "4x3")
-                    if sv != "4x3":
-                        scan_variant = sv
-                        break
+            results.extend(res["results"])
+            downloaded += res["downloaded"]
+            errors += res["errors"]
+            processed += res["processed"]
 
-            if scan_variant and items:
-    # Check if all detail items are 4x3 (likely failed to detect)
-                all_default = all(it.get("variant", "4x3") == "4x3" for it in items)
-                if all_default:
-                    log.info("  Using scan variant '%s' (detail page defaulted to 4x3)", scan_variant)
-                    for it in items:
-                        it["variant"] = scan_variant
-            # Also update title from scan if detail title is generic
-                        if scan_items[0].get("title"):
-                            it["title"] = scan_items[0]["title"]
-
-
-
-
-            wa_info = details.get("whatsapp")
-            variants_str = ", ".join(it.get("variant", "?") for it in items) or "?"
-            wa_tag = " [WHATSAPP]" if wa_info else ""
-            log.info("ORDER %d/%d: %s  (%s, %s, %s)%s",
-                        oi + 1, total_orders, order_id, buyer_name, variants_str,
-                            order.get("ship_day", "?"), wa_tag)
-            # --- Handle WhatsApp orders ---
-            wa_info = details.get("whatsapp")
-            if wa_info:
-                wa_number = wa_info["whatsapp_number"]
-                inc_component = wa_info["included_component"]
-                
-                # Check if folder already exists (by name-orderID pattern)
-                # Create WhatsApp folder inside base_folder
-                wa_base = base_folder / "WhatsApp"
-                wa_base.mkdir(parents=True, exist_ok=True)
-
-
-                # Folder name: name-orderID4-whatsappNumber-includedComponent
-                safe_name = re.sub(r'[<>:"/\\|?*]', '', buyer_name).strip()
-                safe_component = re.sub(r'[<>:"/\\|?*]', '', inc_component).strip()
-
-
-                wa_variant = next(
-                    (it.get("variant") for it in items if it.get("variant", "4x3") != "4x3"),
-                         None) or scan_variant
-                if not wa_variant:
-                    wa_variant = _detect_variant_from_title(
-                  " ".join(it.get("title", "") for it in items + scan_items))
-                wa_suffix = wa_variant if wa_variant and wa_variant != "4x3" else ""
-                wa_folder_name = "-".join(
-                    p for p in (safe_name, order_id_4, wa_number, safe_component, wa_suffix) if p)
-
-
-
-
-                # wa_folder_name = f"{safe_name}-{order_id_4}-{wa_number}-{safe_component}"
-                wa_folder = wa_base / wa_folder_name
-                wa_folder.mkdir(parents=True, exist_ok=True)
-                downloaded += 1
-                log.info("Created WhatsApp folder: %s", wa_folder_name)
-                results.append({
-    "order_id": order_id,
-    "name": buyer_name,
-    "variant": f"WhatsApp ({inc_component})",
-    "status": "whatsapp_created",
-})
-                _emit(q, stage="process", pct=pct,
-      detail=f"📱 WhatsApp order: created folder {wa_folder_name}",
-      done=False,
-      order={"order_id": order_id_4, "name": buyer_name,
-             "variant": f"WA: {inc_component}", "status": "downloaded"})
-
-
-
-                # Skip zip download for WhatsApp orders
-                continue
-                
-            if not items:
-                log.warning("No items found for order %s", order_id)
-                _emit(q, stage="process", pct=pct, 
-                      detail=f"⚠️ No downloadable items for {order_id}", 
-                      done=False)
-                errors += 1
-                results.append({
-                    "order_id": order_id,
-                    "name": buyer_name,
-                    "status": "error",
-                    "reason": "No items found",
-                })
-                continue
-                
-            # Process each item/variant
-            order_downloaded = 0
-            order_skipped = 0
-            
-            for item in items:
-                if _is_stopped(task_id):
-                    _emit(q, stage="stopped", pct=0, 
-                          detail="Stopped by user.", done=True)
-                    return
-                    
-                variant = item.get("variant", "4x3")
-                order_item_id = item.get("order_item_id")
-                
-                # Extract photo count from title for 3x2/3x3 variants
-                photo_count = ""
-                if variant in ("3x2", "3x3"):
-                    title = item.get("title", "")
-                    pc_match = re.search(r'Customised\s+(\d+)', title, re.IGNORECASE)
-                    if pc_match:
-                        photo_count = pc_match.group(1)
-                        
-                folder_name = _build_folder_name(buyer_name, order_id_4, variant, photo_count)
-
-                    
-                # Create the folder
-                target_folder = base_folder / folder_name
-                target_folder.mkdir(parents=True, exist_ok=True)
-                
-                _emit(q, stage="download", pct=pct,
-                      detail=f"Downloading zip for {buyer_name}-{order_id_4} ({variant})...",
-                      done=False)
-                      
-                # Download the zip
-
-                is_last_order = (oi == total_orders - 1)
-                success = _download_zip_for_item(
-                    page, order_id, order_item_id, target_folder, q,
-                    wait=is_last_order
-                )
-                
-                if success:
-                    order_downloaded += 1
-                    downloaded += 1
-                    log.info("Successfully downloaded for %s", folder_name)
-                else:
-                    errors += 1
-                    log.warning("Failed to download for %s", folder_name)
-                    # Remove empty folder if download failed
-                    if target_folder.exists() and not any(target_folder.iterdir()):
-                        target_folder.rmdir()
-                        
-                # Small delay between downloads
-         
-                
-            processed += 1
-            status = "done" if order_downloaded > 0 else (
-                "skipped" if order_skipped > 0 else "error"
-            )
-            results.append({
-                "order_id": order_id,
-                "name": buyer_name,
-                "variants": [it.get("variant") for it in items],
-                "items_detail": [{"variant": it.get("variant", "4x3"), "quantity": it.get("quantity", 1)} for it in items],
-                "downloaded": order_downloaded,
-                "skipped": order_skipped,
-                "status": status,
-            })
-            
-            _emit(q, stage="process", pct=pct,
-                  detail=f"✔️ {buyer_name}-{order_id_4}: "
-                         f"{order_downloaded} downloaded, {order_skipped} skipped",
-                  done=False)
-            
-            order_elapsed = round(time.perf_counter() - order_t0, 1)
-            log.info("DONE %d/%d: %s  (%s, %s) -> %s  [%.1fs]",
-                        oi + 1, total_orders, order_id, buyer_name, variants_str,
-                        status, order_elapsed)
-                  
-        # --- Stage: Done ------------------------------------------------------
+        # ── Stage: Done ───────────────────────────────────────────────────
         elapsed = round(time.perf_counter() - t0, 1)
-        
+
         log_activity("amazon_download", "process_orders", json.dumps({
             "ship_day": ship_day,
             "total_orders": total_orders,
@@ -1555,16 +1814,17 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
             "errors": errors,
             "elapsed": elapsed,
         }))
-        
+
         # Generate report
         try:
             _generate_report(
-                base_folder, results, ship_day, 
-                total_orders + len(early_skipped), downloaded, skipped, errors, elapsed,dup_warnings=dup_warnings
+                base_folder, results, ship_day,
+                total_orders + len(early_skipped), downloaded, skipped, errors, elapsed,
+                dup_warnings=dup_warnings
             )
         except Exception as re_err:
             log.warning("Failed to generate report: %s", re_err)
-            
+
         _emit(q, stage="done", pct=100, done=True,
               detail=f"Completed in {elapsed}s",
               result={
@@ -1577,14 +1837,11 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
                   "elapsed": elapsed,
                   "base_folder": base_folder_path,
               })
-              
+
     except Exception as exc:
         log.exception("Amazon download failed")
         _emit(q, stage="error", pct=0, detail="", done=True,
               error=str(exc))
-              
-# --- Routes -------------------------------------------------------------------
-
 @amazon_bp.route("/amazon-download/base-folder", methods=["GET"])
 def ad_get_base_folder():
     folder = get_setting(SETTING_BASE_FOLDER, "")

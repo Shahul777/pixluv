@@ -14,8 +14,12 @@ import subprocess
 import sys
 import pdf_index_worker
 import label_scan_worker
-
+import math
+import shutil
+import tempfile
+import pdf_combine_worker
 import fitz
+import wetransfer_upload
 from flask import (
     Flask, render_template, request, Response, jsonify, send_file,
 )
@@ -847,7 +851,177 @@ def _number_flipkart_labels(output_folder: Path,
         "unreadable": len(unrecognised_labels),
         "report": "flipkart_label_report.txt",
     }
-def _run_module1(folder_path: str, task_id: str):
+
+
+
+
+
+# chunk files are stitched together in order, so page order is unchanged.
+_COMBINE_PARALLEL_MIN = 8
+_COMBINE_MIN_CHUNK = 4
+_COMBINE_MAX_WORKERS = 8
+_COMBINE_WORKER_SCRIPT = str(Path(__file__).with_name("pdf_combine_worker.py"))
+
+
+def _run_combine_jobs(jobs: list[tuple[int, list[str], str]], n_workers: int,
+                      report) -> list[tuple[int, list[str], str]]:
+    """Run merge `jobs` (i, srcs, out) across worker processes.  Calls
+    report(i) for each finished job and returns jobs that did not succeed
+    (the caller merges those in-process so real errors surface as before)."""
+    job_q: queue.Queue = queue.Queue()
+    for job in jobs:
+        job_q.put(job)
+    undone: list[tuple[int, list[str], str]] = []
+    undone_lock = threading.Lock()
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def _worker_thread() -> None:
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, _COMBINE_WORKER_SCRIPT],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                text=True, encoding="utf-8", creationflags=creationflags)
+        except Exception as exc:
+            _m1_log.warning("Combine worker failed to start: %s", exc)
+            return
+        try:
+            while True:
+                try:
+                    job = job_q.get_nowait()
+                except queue.Empty:
+                    break
+                i, srcs, out = job
+                try:
+                    proc.stdin.write(json.dumps(
+                        {"i": i, "srcs": srcs, "out": out}) + "\n")
+                    proc.stdin.flush()
+                    reply = None
+                    for line in proc.stdout:
+                        if line.startswith(pdf_combine_worker.RESULT_MARK):
+                            reply = json.loads(line[len(pdf_combine_worker.RESULT_MARK):])
+                            break
+                    if reply is None:
+                        raise RuntimeError("worker exited unexpectedly")
+                except Exception as exc:
+                    _m1_log.warning("Combine worker failed on %s: %s", out, exc)
+                    with undone_lock:
+                        undone.append(job)
+                    return
+                if reply.get("ok"):
+                    report(i)
+                else:
+                    with undone_lock:
+                        undone.append(job)
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=30)
+            except Exception:
+                proc.kill()
+
+    threads = [threading.Thread(target=_worker_thread, daemon=True)
+               for _ in range(max(1, min(n_workers, len(jobs))))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    while True:
+        try:
+            undone.append(job_q.get_nowait())
+        except queue.Empty:
+            break
+    undone.sort(key=lambda j: j[0])
+    return undone
+
+
+def _combine_groups(groups: list[tuple[str, list[str]]], label_dir: Path,
+                    total: int, q, t0: float) -> None:
+    """Merge each (out_name, src_paths) group into label_dir/out_name.
+    Output pages/order are the same as the original sequential loop."""
+    groups = [(name, paths) for name, paths in groups if paths]
+    done_count = 0
+    done_lock = threading.Lock()
+
+    def _progress(n_files: int, pct_span: int = 28) -> None:
+        nonlocal done_count
+        with done_lock:
+            done_count += n_files
+            n = done_count
+        pct = 48 + int((n / total) * pct_span) if total else 48
+        elapsed = time.perf_counter() - t0
+        rate = n / elapsed if elapsed > 0 else 1
+        remaining = (total - n) / rate if rate > 0 else 0
+        _emit(q, stage="combine", pct=pct,
+              detail=f"Combined {n}/{total} PDFs", eta_sec=remaining)
+
+    n_files = sum(len(p) for _, p in groups)
+    if n_files < _COMBINE_PARALLEL_MIN:
+        for name, paths in groups:
+            pdf_combine_worker.merge_files(
+                paths, str(label_dir / name),
+                on_file=lambda: _progress(1, 32))
+        return
+
+    # A group with no existing files fails on save ... exactly as before
+    existing_groups: list[tuple[str, list[str]]] = []
+    failing_group: str | None = None
+    for name, paths in groups:
+        existing = [p for p in paths if os.path.exists(p)]
+        if not existing:
+            failing_group = name
+            break
+        existing_groups.append((name, existing))
+
+    cpu = os.cpu_count() or 2
+    n_workers = min(_COMBINE_MAX_WORKERS, max(2, cpu - 1))
+    n_existing = sum(len(p) for _, p in existing_groups)
+    chunk_size = max(_COMBINE_MIN_CHUNK, math.ceil(n_existing / n_workers)) \
+        if n_existing else _COMBINE_MIN_CHUNK
+    _m1_log.info("Combine: %d files, %d worker processes, chunk size %d",
+                 n_existing, n_workers, chunk_size)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="__combine_tmp_", dir=str(label_dir)))
+    try:
+        jobs: list[tuple[int, list[str], str]] = []
+        stitch_jobs: list[tuple[int, list[str], str]] = []
+        for g, (name, paths) in enumerate(existing_groups):
+            out_path = str(label_dir / name)
+            chunks = [paths[s:s + chunk_size]
+                      for s in range(0, len(paths), chunk_size)]
+            if len(chunks) == 1:
+                jobs.append((len(jobs), chunks[0], out_path))
+                continue
+            parts = []
+            for k, chunk in enumerate(chunks):
+                part = str(tmp_dir / f"g{g}_{k:04d}.pdf")
+                jobs.append((len(jobs), chunk, part))
+                parts.append(part)
+            stitch_jobs.append((len(stitch_jobs), parts, out_path))
+
+        job_sizes = {i: len(srcs) for i, srcs, _ in jobs}
+        undone = _run_combine_jobs(jobs, n_workers,
+                                   lambda i: _progress(job_sizes[i]))
+        for i, srcs, out in undone:
+            pdf_combine_worker.merge_files(srcs, out)
+            _progress(len(srcs))
+
+        if stitch_jobs:
+            _emit(q, stage="combine", pct=76,
+                  detail="Joining combined parts...")
+            undone = _run_combine_jobs(stitch_jobs, len(stitch_jobs),
+                                       lambda i: None)
+            for i, srcs, out in undone:
+                pdf_combine_worker.merge_files(srcs, out)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if failing_group is not None:
+        pdf_combine_worker.merge_files([], str(label_dir / failing_group))
+def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
     q = _get_progress_queue(task_id)
     if q is None:
         return
@@ -876,7 +1050,7 @@ def _run_module1(folder_path: str, task_id: str):
             if not d.is_dir():
                 continue
             for f in d.iterdir():
-                if f.is_file()  and f.suffix.lower() == ".pdf" and _is_combined(f.stem):
+                if f.is_file()  and f.suffix.lower() == ".pdf" and (_is_combined(f.stem) or wetransfer_upload.SPLIT_RE.match(f.name)):
                     f.unlink()
 
         _emit(q, stage="cleanup", pct=5, detail="Old files cleaned up.")
@@ -1027,6 +1201,8 @@ def _run_module1(folder_path: str, task_id: str):
 
         label_dir.mkdir(exist_ok=True)
 
+
+
         done_count = 0
         for out_name, group_items in ((combined_name, main_items),
                                       (combined_name_4x6, items_4x6)):
@@ -1052,6 +1228,25 @@ def _run_module1(folder_path: str, task_id: str):
 
             combined_doc.save(str(label_dir / out_name), deflate=False, garbage=0)
             combined_doc.close()
+
+
+
+
+
+
+
+    #     combined_name_4x6 = (f"{len(items_4x6)}-combined-4x6.pdf"
+    #                  if items_4x6 else "")
+
+    #     label_dir.mkdir(exist_ok=True)
+    #     _combine_groups(
+    #     [(combined_name,
+    #   [str(folder / item["new_name"]) for item in main_items]),
+    #  (combined_name_4x6,
+    #   [str(folder / item["new_name"]) for item in items_4x6])],
+    # label_dir, total, q, t0)
+
+ 
 
         _emit(q, stage="combine", pct=80,
               detail="Created in label folder" + " and ".join(
@@ -1159,6 +1354,14 @@ def _run_module1(folder_path: str, task_id: str):
         _emit(q, stage="report", pct=98,
              detail=f"report.txt written ({num_orders} orders, {total_boards} boards)")
 
+        wetransfer_info:dict = {}
+
+        if run_wetransfer:
+            try:
+                wetransfer_info["wetransfer_task_id"] = wetransfer_upload.start_job(folder)
+            except ValueError as exc:
+                wetransfer_info["wetransfer_error"] = str(exc)
+
         elapsed_total = round(time.perf_counter() - t0, 1)
         _emit(q, stage="done", pct=100, done=True,
               detail=f"Completed in {elapsed_total}s",
@@ -1173,6 +1376,7 @@ def _run_module1(folder_path: str, task_id: str):
         "boards_3x3": boards_3x3,
         "boards_4x6": boards_4x6,
                   "elapsed": elapsed_total,
+                  **wetransfer_info
               })
 
     except Exception as exc:
@@ -1197,12 +1401,13 @@ def module1_start():
         return jsonify({"error": "folder_path is required"}), 400
 
     folder_path = os.path.normpath(folder_path)
+    run_wetransfer = bool(data.get("run_wetransfer"))
 
     task_id = f"m1_{int(time.time()*1000)}"
     _new_progress_queue(task_id)
 
     thread = threading.Thread(
-        target=_run_module1, args=(folder_path, task_id), daemon=True,
+        target=_run_module1, args=(folder_path, task_id, run_wetransfer), daemon=True,
     )
     thread.start()
 
@@ -1665,7 +1870,9 @@ app.register_blueprint(amazon_bp)
 
 from flipkart_orders import flipkart_bp        # noqa: E402
 app.register_blueprint(flipkart_bp)
-
+from flipkart_ticket import flipkart_ticket_bp
+app.register_blueprint(flipkart_ticket_bp)
+app.register_blueprint(wetransfer_upload.wetransfer_bp)
 _M6_SETTING_BASE = "m6_base_folder"
 
 # Regex to find Amazon-style order IDs like 407-6518891-4216357
