@@ -1,0 +1,48 @@
+{
+ "error": "Media / Docs / Links tabs did not appear after clicking 'Media, links and docs'",
+ "url": "https://web.whatsapp.com/",
+ "width": 1707,
+ "height": 887,
+ "texts": [
+  "Add to list",
+  "18 photo send",
+  "6:16 pm",
+  "+13",
+  "6:39 pm",
+  "6:43 pm",
+  "Contact info",
+  "Media, links and docs",
+  "19",
+  "Starred messages",
+  "Archived chats are muted",
+  "Disappearing messages",
+  "Off",
+  "Restricted chat",
+  "Chat theme",
+  "Encryption",
+  "Messages are end-to-end encrypted. Click to verify.",
+  "Add to favourites",
+  "Export chat",
+  "Clear chat"
+ ],
+ "icons": [
+  "tail-out"
+ ],
+ "labels": [
+  "Add to list",
+  "Video call",
+  "Voice call",
+  "Search",
+  "Menu",
+  " Delivered ",
+  "Open picture",
+  "Voice message",
+  "Close",
+  " Image from +91 7520 446 149",
+  "Add to favourites",
+  "Export chat",
+  "Clear chat",
+  "Block +91 7520 446 149"
+ ],
+ "header": "+91 7520 446 149\nAdd to list"
+}

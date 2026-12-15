@@ -10,12 +10,12 @@
   const { wa, folders, ui } = NS;
   const { h, fmt } = ui;
 
-  const DOWNLOAD_CONCURRENCY = 3;
+const DOWNLOAD_CONCURRENCY = 2;
+  const MAX_CHATS_PER_RUN = 20;
   const THUMB_CONCURRENCY = 3;
   const THUMB_WIDTH = 360;
   const SCAN_SHARE = 10; // % of the progress bar used while reading the chats
   const CONFIRM_MS = 8000;
-
   const canPreview = (item) => item.kind === 'image' || /^image\/(jpe?g|png|webp|gif|bmp)$/i.test(item.mimetype);
   const chatLabel = (chat) => fmt.phone(chat.phone) || chat.title || chat.pushname || chat.id;
   const docExt = (item) => {
@@ -382,13 +382,42 @@
         const st = wa.status();
         if (!st.ready) throw new Error(st.text);
         this.setProgress({ title: 'Finding archived chats…', rows: [baseRow, tempRow()] });
-        const chats = await wa.listArchivedChats();
+        // const chats = await wa.listArchivedChats();
+        // if (session.cancelled) return this.abortLoading(session);
+        // if (!chats.length) throw new Error('There are no archived chats.');
+        // session.chats = chats.map((c) => ({
+        //   ...c, items: [], texts: [], waCounts: null, skippedVideos: 0, loadError: '', outcome: null, tempDir: null, tempNames: null,
+        // }));
+        // const total = session.chats.length;
+
+        // // 1) Read every chat's messages (local data, quick).
+        // for (let i = 0; i < total; i += 1) {
+        //   if (session.cancelled) return this.abortLoading(session);
+        //   const chat = session.chats[i];
+        //   this.setProgress({
+        //     title: 'Reading archived chats…',
+        //     pct: (i / total) * SCAN_SHARE,
+        //     rows: [baseRow, tempRow(), ['Archived chats', String(total)], ['Reading chat', `${i + 1} / ${total} · ${chatLabel(chat)}`]],
+        //   });
+        //   try {
+        //     Object.assign(chat, await wa.loadChat(chat.id));
+        //   } catch (err) {
+        //     chat.loadError = wa.errorText(err);
+        //   }
+        // }
+
+        const allChats = await wa.listArchivedChats();
         if (session.cancelled) return this.abortLoading(session);
-        if (!chats.length) throw new Error('There are no archived chats.');
+        if (!allChats.length) throw new Error('There are no archived chats.');
+        session.totalArchived = allChats.length;
+        const chats = allChats.slice(0, MAX_CHATS_PER_RUN);
         session.chats = chats.map((c) => ({
           ...c, items: [], texts: [], waCounts: null, skippedVideos: 0, loadError: '', outcome: null, tempDir: null, tempNames: null,
         }));
         const total = session.chats.length;
+        const archivedLabel = total < session.totalArchived
+          ? `${total} of ${session.totalArchived} (batch)`
+          : String(total);
 
         // 1) Read every chat's messages (local data, quick).
         for (let i = 0; i < total; i += 1) {
@@ -397,13 +426,14 @@
           this.setProgress({
             title: 'Reading archived chats…',
             pct: (i / total) * SCAN_SHARE,
-            rows: [baseRow, tempRow(), ['Archived chats', String(total)], ['Reading chat', `${i + 1} / ${total} · ${chatLabel(chat)}`]],
+            rows: [baseRow, tempRow(), ['Archived chats', archivedLabel], ['Reading chat', `${i + 1} / ${total} · ${chatLabel(chat)}`]],
           });
           try {
             Object.assign(chat, await wa.loadChat(chat.id));
           } catch (err) {
             chat.loadError = wa.errorText(err);
           }
+          await new Promise((r) => setTimeout(r, 50));
         }
 
         // One temp subfolder per chat, e.g. "003 +91 95661 98122".
@@ -430,7 +460,7 @@
             rows: [
               baseRow,
               tempRow(),
-              ['Archived chats', String(total)],
+      ['Archived chats', archivedLabel],
               ['Files', `${done} / ${jobs.length} downloaded`],
               ['Current chat', job ? `${chatLabel(job.chat)} (${job.ci + 1}/${total})` : '–'],
               ['Failed', String(failed)],
@@ -441,9 +471,10 @@
         report(null);
         await runPool(jobs, DOWNLOAD_CONCURRENCY, async (job) => {
           try {
-            const blob = await wa.downloadItem(job.item);
+            let blob = await wa.downloadItem(job.item);
             if (session.cancelled) return; // the temp folder is about to be deleted
             await this.storeItem(session, job.chat, job.item, blob);
+            blob = null;
           } catch (err) {
             job.item.error = wa.errorText(err);
             failed += 1;
@@ -1235,18 +1266,21 @@
           h('td', { text: o.files ? String(o.files) : '' }),
           h('td', { text: o.note || '' }));
       });
+const remaining = Math.max(0, (s.totalArchived || s.chats.length) - s.chats.length);
       this.showCard(
-        h('h2', { text: 'All archived chats are done' }),
+        h('h2', { text: remaining ? `Batch done (${s.chats.length} of ${s.totalArchived} archived chats)` : 'All archived chats are done' }),
         h('div', {
           class: 'muted',
-          text: `Saved ${fmt.count(s.stats.saved, 'chat')} (${fmt.count(s.stats.files, 'file')}) · marked unread ${s.stats.unread} · skipped ${s.stats.skipped} · temp files deleted from ${s.tempHandle.name}`,
+          text: `Saved ${fmt.count(s.stats.saved, 'chat')} (${fmt.count(s.stats.files, 'file')}) · marked unread ${s.stats.unread} · skipped ${s.stats.skipped} · temp files deleted from ${s.tempHandle.name}`
+            + (remaining ? ` · ${fmt.count(remaining, 'archived chat')} remaining` : ''),
         }),
         h('div', { class: 'table-wrap' },
           h('table', {},
             h('thead', {}, h('tr', {}, ...['#', 'Chat', 'Media', 'Result', 'Folder', 'Files', 'Note'].map((t) => h('th', { text: t })))),
             h('tbody', {}, ...rows))),
         h('div', { class: 'card-actions' },
-          h('button', { class: 'btn primary', text: 'Close', onclick: () => { this.endSession(); this.hideOverlay(); } })));
+          h('button', { class: remaining ? 'btn ghost' : 'btn primary', text: 'Close', onclick: () => { this.endSession(); this.hideOverlay(); } }),
+          remaining ? h('button', { class: 'btn primary', text: 'Process next batch', onclick: () => this.startProcess(true) }) : null));
       this.refreshLauncher();
     }
   }

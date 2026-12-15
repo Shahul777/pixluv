@@ -1,0 +1,53 @@
+{
+ "error": "Media / Docs / Links tabs did not appear after clicking 'Media, links and docs'",
+ "url": "https://web.whatsapp.com/",
+ "width": 1707,
+ "height": 887,
+ "texts": [
+  "Add to list",
+  "7:19 pm",
+  "+57",
+  "+91 79054 35330",
+  "OD439393854579925100",
+  "Send screenshot",
+  "11:29 pm",
+  "Sunday",
+  "1:25 am",
+  "Contact info",
+  "Media, links and docs",
+  "61",
+  "Starred messages",
+  "Archived chats are muted",
+  "Disappearing messages",
+  "Off",
+  "Restricted chat",
+  "Chat theme",
+  "Encryption",
+  "Messages are end-to-end encrypted. Click to verify.",
+  "Add to favourites",
+  "Export chat",
+  "Clear chat"
+ ],
+ "icons": [
+  "tail-out"
+ ],
+ "labels": [
+  "Add to list",
+  "Video call",
+  "Voice call",
+  "Search",
+  "Menu",
+  "Open picture",
+  "Forward media",
+  "Quoted message",
+  " Delivered ",
+  "Voice message",
+  "Close",
+  " Image from +91 79054 35330",
+  "Add to favourites",
+  "Export chat",
+  "Clear chat",
+  "Block +91 79054 35330"
+ ],
+ "header": "+91 79054 35330\nAdd to list"
+}

@@ -24,7 +24,7 @@ if not log.handlers:
     log.addHandler(_h)
 
 WT_URL = "https://wetransfer.com/"
-RECIPIENT_EMAIL = "shahulzhamee@gmail.com"
+RECIPIENT_EMAIL = "penprintstk@gmail.com"
 BROWSER_DATA_DIR = Path(__file__).parent / ".wetransfer_browser_data"
 
 # (Line 46 cropped in screenshot)

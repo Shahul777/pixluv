@@ -6,7 +6,10 @@
   const WPP = window.WPP;
 
   // Message types that are downloaded and can be saved into an order folder.
+// Message types that are downloaded and can be saved into an order folder.
   const SAVE_TYPES = new Set(['image', 'document']);
+  const MAX_MESSAGES_PER_CHAT = 250; // prevents WA-JS from loading years of chat history into RAM
+  const SKIP_GROUPS = true;          // set to false if you also take orders in archived group chats
 
   // Non-text message types shown (as a label) in the chat text panel.
   const TYPE_LABELS = {
@@ -62,11 +65,12 @@
     return '';
   }
 
-  /** Archived chats, oldest activity first = bottom of WhatsApp's archived list first. */
+/** Archived chats, oldest activity first = bottom of WhatsApp's archived list first. */
   async function listArchivedChats() {
     const models = await WPP.chat.list({ onlyArchived: true, ignoreGroupMetadata: true });
     const chats = [];
     for (const c of models) {
+      if (SKIP_GROUPS && c.isGroup) continue;
       const wid = c.id;
       chats.push({
         id: wid._serialized || String(wid),
@@ -83,7 +87,9 @@
   }
 
   async function messages(chatId, media) {
-    const options = media ? { count: -1, media } : { count: -1 };
+    const options = media
+      ? { count: MAX_MESSAGES_PER_CHAT, media }
+      : { count: MAX_MESSAGES_PER_CHAT };
     const list = await WPP.chat.getMessages(chatId, options);
     return Array.isArray(list) ? list : [];
   }
@@ -135,17 +141,12 @@
    * `waCounts` mirrors WhatsApp's own "Media, links and docs" screen (Media tab = photos,
    * videos and GIFs, Docs tab = documents) so the downloaded count can be cross-checked.
    */
-  async function loadChat(chatId) {
+async function loadChat(chatId) {
     const all = uniqueById(await messages(chatId)).sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0));
-
-    let mediaTab = null;
-    let docsTab = null;
-    try { mediaTab = uniqueById(await messages(chatId, 'all')); } catch (_) { /* counts unknown */ }
-    try { docsTab = uniqueById(await messages(chatId, 'document')); } catch (_) { /* counts unknown */ }
 
     const items = [];
     const seen = new Set();
-    for (const m of [...all, ...(mediaTab || []), ...(docsTab || [])]) {
+    for (const m of all) {
       if (!SAVE_TYPES.has(m.type)) continue;
       const id = msgId(m);
       if (!id || seen.has(id)) continue;
@@ -154,18 +155,16 @@
     }
     items.sort((a, b) => a.t - b.t);
 
-    const countType = (list, pred) => (list ? list.filter(pred).length : null);
     const waCounts = {
-      photos: countType(mediaTab, (m) => m.type === 'image'),
-      videos: countType(mediaTab, (m) => m.type === 'video'),
-      docs: countType(docsTab, (m) => m.type === 'document'),
+      photos: all.filter((m) => m.type === 'image').length,
+      videos: all.filter((m) => m.type === 'video').length,
+      docs: all.filter((m) => m.type === 'document').length,
     };
-    const skippedVideos = all.filter((m) => m.type === 'video').length;
+    const skippedVideos = waCounts.videos;
     const texts = all.map(toText).filter(Boolean);
 
     return { items, texts, waCounts, skippedVideos };
   }
-
   function toBlob(data, mimetype) {
     if (data instanceof Blob) return data;
     if (data && typeof data.forceToBlob === 'function') {

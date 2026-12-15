@@ -1873,6 +1873,10 @@ app.register_blueprint(flipkart_bp)
 from flipkart_ticket import flipkart_ticket_bp
 app.register_blueprint(flipkart_ticket_bp)
 app.register_blueprint(wetransfer_upload.wetransfer_bp)
+
+
+from whatsapp_flipkart import flipkart_whatsapp_bp
+app.register_blueprint(flipkart_whatsapp_bp)
 _M6_SETTING_BASE = "m6_base_folder"
 
 # Regex to find Amazon-style order IDs like 407-6518891-4216357

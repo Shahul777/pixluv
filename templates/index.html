@@ -132,7 +132,11 @@
 .tab-bar::-webkit-scrollbar {
     display: none; /* Hide scrollbar in Chrome/Edge */
 }
-
+.fko-wa-filter.active {
+    background: rgba(139, 92, 246, 0.25) !important;
+    border-color: rgba(167, 139, 250, 0.75) !important;
+    box-shadow: 0 0 12px rgba(139, 92, 246, 0.3);
+}
 .tab-btn {
     padding: 7px 12px;
     border-radius: 10px;
@@ -1969,6 +1973,137 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
         <tbody id="fkoTbody"></tbody>
       </table>
     </div>
+
+
+
+
+    <div style="margin-top:22px; padding-top:16px; border-top:1px solid rgba(255,255,255,0.08);">
+  <div class="module-title" style="font-size:1rem;">
+    &#128172; WhatsApp Archived Chats &rarr; Order Folders
+    <span class="status-pill pill-pending" id="fkoWaPill">Idle</span>
+  </div>
+  <p class="module-desc" style="margin-left:0;">
+    Goes through every <strong>archived</strong> WhatsApp chat (bottom of the list first), reads the
+    Flipkart order id (<em>OD…</em>) from the customer's screenshots or messages, matches it with
+    <code>FlipkartReport.txt</code> and the <em>BuyerName-XXXX</em> folder in the Base Folder above,
+    saves all photos &amp; documents the customer sent into that folder and <strong>unarchives</strong>
+    the chat. No / several / unknown order ids or failed downloads &rarr; the chat stays archived and is
+    <strong>marked unread</strong>. Every chat is logged in <code>WhatsAppMediaReport.csv</code>.<br>
+    1. <em>Process FLIPKART WhatsApp Chats</em> opens WhatsApp Web (scan the QR code the first time) and
+    checks it is ready; you can close that browser afterwards. 2. <em>Run WhatsApp Automation</em> does the work.
+  </p>
+<div class="form-row" style="flex-wrap:wrap; align-items:center; margin-bottom:12px;">
+    <button id="fkoWaCheckBtn" class="btn btn-primary">&#128241; Process FLIPKART WhatsApp Chats</button>
+    <button id="fkoWaRunBtn" class="btn btn-success">&#9654; Run WhatsApp Automation</button>
+    <button id="fkoWaViewReportBtn" class="btn btn-outline"
+            title="Load WhatsAppMediaReport.csv from the Base Folder">
+      <i class="ri-file-list-3-line"></i> View WhatsApp Report
+    </button>
+    <label style="font-size:.82rem; color:#bbb; display:flex; align-items:center; gap:6px;">
+      Max chats <input type="number" id="fkoWaLimit" class="form-input" value="0" min="0"
+                       style="width:80px; padding:6px 8px;" title="0 = all archived chats">
+    </label>
+    <label style="font-size:.82rem; color:#bbb; display:flex; align-items:center; gap:6px;"
+           title="Only detect and report — nothing is saved, unarchived or marked unread">
+      <input type="checkbox" id="fkoWaDryRun"> Dry run
+    </label>
+    <label style="font-size:.82rem; color:#bbb; display:flex; align-items:center; gap:6px;"
+           title="Numbers already in WhatsAppMediaReport.csv of this folder are skipped unless this is ticked">
+      <input type="checkbox" id="fkoWaReprocess"> Re-process chats already in report
+    </label>
+  </div>
+
+  <!-- Start dialog: which download method goes first -->
+  <div id="fkoWaDialog" style="display:none; position:fixed; inset:0; z-index:9999; background:rgba(0,0,0,0.6);
+                               align-items:center; justify-content:center;">
+    <div style="background:#1e1e2e; border:1px solid rgba(255,255,255,0.12); border-radius:14px;
+                padding:22px 26px; width:min(560px, 92vw); color:#ddd; font-size:.86rem; line-height:1.5;">
+      <div style="font-size:1.05rem; font-weight:700; color:#f0f0f0; margin-bottom:10px;">
+        &#9654; Start WhatsApp automation
+      </div>
+      <div id="fkoWaDlgInfo" style="color:#aaa; margin-bottom:14px;"></div>
+      <div style="font-weight:600; color:#ccc; margin-bottom:6px;">Download media with:</div>
+      <label style="display:flex; gap:8px; align-items:flex-start; margin-bottom:8px; cursor:pointer;">
+        <input type="radio" name="fkoWaDlgMethod" value="ui" style="margin-top:4px;">
+        <span><strong>Media panel first</strong> — opens <em>Media, links and docs</em>, ticks every photo /
+          document and clicks Download, like you do by hand.</span>
+      </label>
+      <label style="display:flex; gap:8px; align-items:flex-start; margin-bottom:12px; cursor:pointer;">
+        <input type="radio" name="fkoWaDlgMethod" value="wpp" style="margin-top:4px;">
+        <span><strong>WA-JS first</strong> — WhatsApp's own download function for the same list
+          (faster, no clicking).</span>
+      </label>
+      <label style="display:flex; gap:8px; align-items:flex-start; margin-bottom:14px; cursor:pointer;">
+        <input type="checkbox" id="fkoWaDlgFallback" style="margin-top:4px;">
+        <span>If it fails for a chat, try the other method.<br>
+          <span style="color:#888; font-size:.78rem;">Untick to test one method on its own — a failing chat is
+            then marked unread. The report shows which method was used for every chat.</span></span>
+      </label>
+      <div id="fkoWaDlgWarn" style="color:#fbbf24; margin-bottom:14px;"></div>
+      <div style="display:flex; gap:10px; justify-content:flex-end;">
+        <button id="fkoWaDlgCancel" class="btn" style="background:rgba(255,255,255,0.08); color:#ddd;">Cancel</button>
+        <button id="fkoWaDlgStart" class="btn btn-success">&#9654; Start</button>
+      </div>
+    </div>
+  </div>
+  <div id="fkoWaStatus" style="display:none; font-size:.84rem; color:#60a5fa; margin-bottom:10px;"></div>
+  <div id="fkoWaSummary" style="display:none; font-size:.84rem; color:#bbb; margin-bottom:10px;"></div>
+  <!-- <div id="fkoWaTableWrap" style="display:none; max-height:460px; overflow:auto;">
+    <table class="results-table" style="width:100%; font-size:.8rem; border-collapse:collapse;">
+      <thead>
+        <tr style="text-align:left; border-bottom:1px solid rgba(255,255,255,0.1);">
+          <th style="padding:6px 8px;">#</th>
+          <th style="padding:6px 8px;">Mobile</th>
+          <th style="padding:6px 8px;">Order ID</th>
+          <th style="padding:6px 8px;">Folder</th>
+          <th style="padding:6px 8px;">Media</th>
+          <th style="padding:6px 8px;">Result</th>
+          <th style="padding:6px 8px;">WhatsApp</th>
+          <th style="padding:6px 8px;">Notes</th>
+        </tr>
+      </thead>
+      <tbody id="fkoWaTbody"></tbody>
+    </table>
+  </div> -->
+
+  <div id="fkoWaFilterBar" style="display:none; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
+    <span style="font-size:.76rem; color:#94a3b8; font-weight:700; text-transform:uppercase; letter-spacing:.5px;">Filter:</span>
+    <button type="button" class="btn btn-outline fko-wa-filter active" data-filter="all"
+            style="padding:5px 12px; font-size:.76rem;">
+      All <span class="count-badge" id="fkoWaCntAll" style="margin-left:4px;">0</span>
+    </button>
+    <button type="button" class="btn btn-outline fko-wa-filter" data-filter="done"
+            style="padding:5px 12px; font-size:.76rem; color:#4ade80; border-color:rgba(74,222,128,0.35);">
+      Done <span class="count-badge" id="fkoWaCntDone" style="margin-left:4px; background:rgba(74,222,128,0.15); color:#4ade80; border-color:rgba(74,222,128,0.3);">0</span>
+    </button>
+    <button type="button" class="btn btn-outline fko-wa-filter" data-filter="partial"
+            style="padding:5px 12px; font-size:.76rem; color:#fbbf24; border-color:rgba(251,191,36,0.35);">
+      Partial <span class="count-badge" id="fkoWaCntPartial" style="margin-left:4px; background:rgba(251,191,36,0.15); color:#fbbf24; border-color:rgba(251,191,36,0.3);">0</span>
+    </button>
+    <button type="button" class="btn btn-outline fko-wa-filter" data-filter="failed"
+            style="padding:5px 12px; font-size:.76rem; color:#f87171; border-color:rgba(248,113,113,0.35);">
+      Failed <span class="count-badge" id="fkoWaCntFailed" style="margin-left:4px; background:rgba(248,113,113,0.15); color:#f87171; border-color:rgba(248,113,113,0.3);">0</span>
+    </button>
+  </div>
+
+  <div id="fkoWaTableWrap" style="display:none; max-height:460px; overflow:auto;">
+    <table class="results-table" style="width:100%; font-size:.8rem; border-collapse:collapse;">
+      <thead>
+        <tr style="text-align:left; border-bottom:1px solid rgba(255,255,255,0.1);">
+          <th style="padding:6px 8px;">#</th>
+          <th style="padding:6px 8px;">Mobile</th>
+          <th style="padding:6px 8px;">Order ID</th>
+          <th style="padding:6px 8px;">Folder</th>
+          <th style="padding:6px 8px;">Media</th>
+          <th style="padding:6px 8px;">Result</th>
+          <th style="padding:6px 8px;">Quantity | Product</th>
+          <th style="padding:6px 8px;">Notes</th>
+        </tr>
+      </thead>
+      <tbody id="fkoWaTbody"></tbody>
+    </table>
+  </div>
+</div>
   </div>
 </div>
 
@@ -6959,6 +7094,523 @@ $saveFolder.addEventListener('click', function() {
             notyf.error(text);
         }
     };
+})();
+</script>
+
+<!-- <script>
+(function() {
+  var $base     = document.getElementById('fkoBase');
+  var $checkBtn = document.getElementById('fkoWaCheckBtn');
+  var $runBtn   = document.getElementById('fkoWaRunBtn');
+  var $limit    = document.getElementById('fkoWaLimit');
+  var $dryRun   = document.getElementById('fkoWaDryRun');
+  var $reproc   = document.getElementById('fkoWaReprocess');
+  var $dlg      = document.getElementById('fkoWaDialog');
+  var $dlgInfo  = document.getElementById('fkoWaDlgInfo');
+  var $dlgWarn  = document.getElementById('fkoWaDlgWarn');
+  var $dlgFb    = document.getElementById('fkoWaDlgFallback');
+  var dlgBody   = null;
+  var METHOD_NAMES = { ui: 'Media panel', wpp: 'WA-JS' };
+  var $pill     = document.getElementById('fkoWaPill');
+  var $status   = document.getElementById('fkoWaStatus');
+  var $summary  = document.getElementById('fkoWaSummary');
+  var $wrap     = document.getElementById('fkoWaTableWrap');
+  var $tbody    = document.getElementById('fkoWaTbody');
+  var CHECK_HTML = $checkBtn.innerHTML;
+  var RUN_HTML   = $runBtn.innerHTML;
+  var taskId = null, taskKind = null, es = null, rowNo = 0;
+
+  var COLORS = { done: '#4ade80', matched: '#4ade80', partial: '#fbbf24',
+                 failed: '#f87171', error: '#f87171', skipped: '#9ca3af' };
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function setPill(cls, text) { $pill.className = 'status-pill ' + cls; $pill.textContent = text; }
+  function setStatus(html) { $status.style.display = 'block'; $status.innerHTML = html; }
+
+  function resetButtons() {
+    taskId = null; taskKind = null;
+    if (es) { es.close(); es = null; }
+    $checkBtn.innerHTML = CHECK_HTML; $runBtn.innerHTML = RUN_HTML;
+    $checkBtn.disabled = false; $runBtn.disabled = false;
+  }
+
+  function addRow(r) {
+    rowNo++;
+    var media = r.saved != null && r.saved !== ''
+      ? (r.saved + (r.already ? ' (+' + r.already + ' existing)' : '') +
+          (r.failed ? ' / <span style="color:#f87171;">' + r.failed + ' failed</span>' : ''))
+      : ((r.photos || 0) + (r.videos || 0) + (r.docs || 0)) + ' found';
+    var tr = document.createElement('tr');
+    tr.style.borderBottom = '1px solid rgba(255,255,255,0.05)';
+    tr.innerHTML =
+      '<td style="padding:5px 8px;">' + rowNo + '</td>' +
+      '<td style="padding:5px 8px; white-space:nowrap;">' + esc(r.phone) +
+        (r.name ? '<br><span style="opacity:.6; font-size:.72rem;">' + esc(r.name) + '</span>' : '') + '</td>' +
+      '<td style="padding:5px 8px; font-size:.74rem;">' + esc(r.order_id || '–') + '</td>' +
+      '<td style="padding:5px 8px;"><span class="code-name">' + esc(r.folder || '–') + '</span></td>' +
+      '<td style="padding:5px 8px; white-space:nowrap;">' + media +
+        (r.panel_count !== '' && r.panel_count != null
+          ? '<br><span style="opacity:.6; font-size:.72rem;">WA count: ' + esc(r.panel_count) + '</span>' : '') + '</td>' +
+      '<td style="padding:5px 8px; color:' + (COLORS[r.status] || '#bbb') + '; font-weight:600;">' + esc(r.status) + '</td>' +
+      '<td style="padding:5px 8px; white-space:nowrap;">' + esc(r.action) + '</td>' +
+      '<td style="padding:5px 8px; font-size:.74rem; opacity:.85;">' + esc(r.reason) +
+        (r.method ? '<br><span style="opacity:.6;">via ' + esc(r.method) + '</span>' : '') + '</td>';
+    $tbody.appendChild(tr);
+    $wrap.scrollTop = $wrap.scrollHeight;
+  }
+
+  function showResult(m) {
+    var r = m.result;
+    if (!r) return;
+    if (r.kind === 'check') {
+      setPill('pill-done', 'Ready');
+      setStatus('<span style="color:#4ade80;">&#10004; WhatsApp is logged in' +
+        (r.me ? ' as +' + esc(r.me) : '') + ' and synced.</span> ' +
+        'Archived chats: <strong>' + r.archived + '</strong> &middot; Orders in FlipkartReport.txt: <strong>' +
+        r.orders + '</strong> &middot; Folders: <strong>' + r.folders + '</strong><br>' +
+        'You can close the browser now and click <em>Run WhatsApp Automation</em>.');
+      return;
+    }
+    setPill(m.stage === 'stopped' ? 'pill-pending' : 'pill-done', m.stage === 'stopped' ? 'Stopped' : 'Done');
+    $summary.style.display = 'block';
+    $summary.innerHTML = (r.dry_run ? '<strong style="color:#fbbf24;">DRY RUN</strong> &middot; ' : '') +
+      'Chats: <strong>' + r.processed + '/' + r.total + '</strong> &middot; ' +
+      (r.unarchive_enabled ? 'Unarchived (done)' : 'Done (kept archived – unarchive off)') +
+      ': <strong style="color:#4ade80;">' + r.done + '</strong> &middot; ' +
+      (r.dry_run ? 'Matched: <strong style="color:#4ade80;">' + r.matched + '</strong> &middot; ' : '') +
+      'Partial: <strong style="color:#fbbf24;">' + r.partial + '</strong> &middot; ' +
+      'Failed (marked unread): <strong style="color:#f87171;">' + (r.failed + r.error) + '</strong> &middot; ' +
+      'Skipped: <strong>' + r.skipped + '</strong> &middot; ' +
+      'Already in report (not opened): <strong>' + (r.already_done || 0) + '</strong> &middot; ' +
+      'Media saved: <strong>' + r.media_saved + '</strong> &middot; ' +
+      r.elapsed + 's<br>Download: <strong>' + esc(METHOD_NAMES[r.method] || r.method) + ' first</strong>' +
+      (r.fallback_enabled ? ' (fallback on)' : ' (no fallback)') + ' &middot; ' +
+      'used media panel: <strong>' + (r.used_ui || 0) + '</strong> &middot; ' +
+      'used WA-JS: <strong>' + (r.used_wpp || 0) + '</strong> &middot; ' +
+      'needed fallback: <strong style="color:#fbbf24;">' + (r.used_fallback || 0) + '</strong>' +
+      '<br>Report: <span class="code-name">' + esc(r.report) + '</span>';
+  }
+
+  function openRunDialog(base) {
+    var limit = parseInt($limit.value, 10) || 0;
+    dlgBody = { base_folder: base, dry_run: $dryRun.checked, reprocess: $reproc.checked, limit: limit };
+    var method = localStorage.getItem('fkoWaMethod') === 'wpp' ? 'wpp' : 'ui';
+    document.querySelector('input[name="fkoWaDlgMethod"][value="' + method + '"]').checked = true;
+    $dlgFb.checked = localStorage.getItem('fkoWaFallback') !== '0';
+    $dlgInfo.innerHTML = 'Base folder: <span class="code-name">' + esc(base) + '</span><br>' +
+      'Chats: <strong>' + (limit ? 'first ' + limit : 'all archived') + '</strong>' +
+      (dlgBody.reprocess ? ' (including chats already in the report)' : ' (chats already in the report are skipped)') +
+      (dlgBody.dry_run ? '<br><strong style="color:#4ade80;">DRY RUN</strong> – nothing is saved, unarchived or marked unread.' : '');
+    $dlgWarn.textContent = dlgBody.dry_run ? '' : (unarchiveOn
+      ? 'Matched chats are saved and UNARCHIVED, the rest are MARKED UNREAD.'
+      : 'Matched chats are saved but stay ARCHIVED (unarchive is switched off in the code); the rest are MARKED UNREAD.');
+    $dlg.style.display = 'flex';
+  }
+
+  var unarchiveOn = false;
+  fetch('/flipkart-whatsapp/config')
+    .then(function (r) { return r.json(); })
+    .then(function (d) { unarchiveOn = !!d.unarchive_enabled; })
+    .catch(function () {});
+
+  function closeRunDialog() { $dlg.style.display = 'none'; dlgBody = null; }
+
+  document.getElementById('fkoWaDlgCancel').addEventListener('click', closeRunDialog);
+  $dlg.addEventListener('click', function (e) { if (e.target === $dlg) closeRunDialog(); });
+  document.getElementById('fkoWaDlgStart').addEventListener('click', function () {
+    if (!dlgBody) return;
+    var body = dlgBody;
+    body.method = document.querySelector('input[name="fkoWaDlgMethod"]:checked').value;
+    body.fallback = $dlgFb.checked;
+    localStorage.setItem('fkoWaMethod', body.method);
+    localStorage.setItem('fkoWaFallback', body.fallback ? '1' : '0');
+    closeRunDialog();
+    $tbody.innerHTML = ''; rowNo = 0; $wrap.style.display = 'block'; $summary.style.display = 'none';
+    launch('run', body);
+  });
+
+  function start(kind) {
+    if (taskId) {
+      fetch('/flipkart-whatsapp/stop/' + encodeURIComponent(taskId), { method: 'POST' });
+      (kind === 'check' ? $checkBtn : $runBtn).disabled = true;
+      setStatus('Stopping after the current chat…');
+      return;
+    }
+    var base = $base.value.trim();
+    if (!base) { alert('Set and save the Base Folder (ship image folder) first.'); return; }
+    if (kind === 'run') { openRunDialog(base); return; }
+    launch(kind, { base_folder: base });
+  }
+
+  function launch(kind, body) {
+    $checkBtn.disabled = true; $runBtn.disabled = true;
+    setPill('pill-running', kind === 'check' ? 'Checking' : 'Running');
+    setStatus('Starting…');
+
+    fetch('/flipkart-whatsapp/' + kind, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (d.error) { setPill('pill-pending', 'Error'); setStatus('<span style="color:#f87171;">' + esc(d.error) + '</span>'); resetButtons(); return; }
+      taskId = d.task_id; taskKind = kind;
+      var $btn = kind === 'check' ? $checkBtn : $runBtn;
+      $btn.disabled = false; $btn.innerHTML = '&#9632; Stop';
+      es = new EventSource('/flipkart-whatsapp/progress/' + encodeURIComponent(taskId));
+      es.onmessage = function (ev) {
+        var m = JSON.parse(ev.data);
+        if (m.error) {
+          setPill('pill-pending', 'Error');
+          setStatus('<span style="color:#f87171;">Error: ' + esc(m.error) + '</span>');
+        } else if (m.detail && !m.done) {
+          setStatus((m.needs_login ? '<strong style="color:#fbbf24;">' : '') +
+                    (m.pct ? m.pct + '% — ' : '') + esc(m.detail) + (m.needs_login ? '</strong>' : ''));
+        } else if (m.done && m.stage === 'stopped' && !m.result) {
+          setPill('pill-pending', 'Stopped'); setStatus('Stopped.');
+        }
+        if (m.chat) addRow(m.chat);
+        if (m.done) {
+          if (m.result) {
+            if (m.result.kind === 'run' && !m.error) setStatus(esc(m.detail || 'Done.'));
+            showResult(m);
+            if (m.error) setPill('pill-pending', 'Error');
+          }
+          resetButtons();
+        }
+      };
+      es.onerror = function () {
+        setStatus('<span style="color:#f87171;">Lost connection to the progress stream.</span>');
+        resetButtons();
+      };
+    })
+    .catch(function (e) { setStatus('<span style="color:#f87171;">Request failed: ' + esc(e.message) + '</span>'); resetButtons(); });
+  }
+
+  $checkBtn.addEventListener('click', function () {
+    if (taskId && taskKind !== 'check') return;
+    start('check');
+  });
+  $runBtn.addEventListener('click', function () {
+    if (taskId && taskKind !== 'run') return;
+    start('run');
+  });
+})();
+
+
+
+</script> -->
+
+
+
+<script>
+(function() {
+  var $base       = document.getElementById('fkoBase');
+  var $checkBtn   = document.getElementById('fkoWaCheckBtn');
+  var $runBtn     = document.getElementById('fkoWaRunBtn');
+  var $viewBtn    = document.getElementById('fkoWaViewReportBtn');
+  var $limit      = document.getElementById('fkoWaLimit');
+  var $dryRun     = document.getElementById('fkoWaDryRun');
+  var $reproc     = document.getElementById('fkoWaReprocess');
+  var $dlg        = document.getElementById('fkoWaDialog');
+  var $dlgInfo    = document.getElementById('fkoWaDlgInfo');
+  var $dlgWarn    = document.getElementById('fkoWaDlgWarn');
+  var $dlgFb      = document.getElementById('fkoWaDlgFallback');
+  var dlgBody     = null;
+  var METHOD_NAMES = { ui: 'Media panel', wpp: 'WA-JS' };
+  var $pill       = document.getElementById('fkoWaPill');
+  var $status     = document.getElementById('fkoWaStatus');
+  var $summary    = document.getElementById('fkoWaSummary');
+  var $filterBar  = document.getElementById('fkoWaFilterBar');
+  var $filterBtns = document.querySelectorAll('.fko-wa-filter');
+  var $cntAll     = document.getElementById('fkoWaCntAll');
+  var $cntDone    = document.getElementById('fkoWaCntDone');
+  var $cntPartial = document.getElementById('fkoWaCntPartial');
+  var $cntFailed  = document.getElementById('fkoWaCntFailed');
+  var $wrap       = document.getElementById('fkoWaTableWrap');
+  var $tbody      = document.getElementById('fkoWaTbody');
+  var CHECK_HTML  = $checkBtn.innerHTML;
+  var RUN_HTML    = $runBtn.innerHTML;
+  var VIEW_HTML   = $viewBtn.innerHTML;
+  var taskId = null, taskKind = null, es = null, rowNo = 0;
+  var activeFilter = 'all';
+  var filterCounts = { all: 0, done: 0, partial: 0, failed: 0 };
+
+  var COLORS = { done: '#4ade80', matched: '#4ade80', partial: '#fbbf24',
+                 failed: '#f87171', error: '#f87171', skipped: '#9ca3af' };
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function setPill(cls, text) { $pill.className = 'status-pill ' + cls; $pill.textContent = text; }
+  function setStatus(html) { $status.style.display = 'block'; $status.innerHTML = html; }
+
+  function statusBucket(status) {
+    var st = String(status || '').toLowerCase();
+    if (st === 'done' || st === 'matched') return 'done';
+    if (st === 'partial') return 'partial';
+    if (st === 'failed' || st === 'error') return 'failed';
+    return 'other';
+  }
+
+  function updateFilterBadges() {
+    $cntAll.textContent = filterCounts.all;
+    $cntDone.textContent = filterCounts.done;
+    $cntPartial.textContent = filterCounts.partial;
+    $cntFailed.textContent = filterCounts.failed;
+  }
+
+  function applyFilter(filter) {
+    activeFilter = filter || 'all';
+    $filterBtns.forEach(function (b) {
+      b.classList.toggle('active', b.dataset.filter === activeFilter);
+    });
+    $tbody.querySelectorAll('tr').forEach(function (tr) {
+      tr.style.display = (activeFilter === 'all' || tr.dataset.bucket === activeFilter) ? '' : 'none';
+    });
+  }
+
+  $filterBtns.forEach(function (b) {
+    b.addEventListener('click', function () { applyFilter(b.dataset.filter); });
+  });
+
+  function resetTable() {
+    $tbody.innerHTML = '';
+    rowNo = 0;
+    filterCounts = { all: 0, done: 0, partial: 0, failed: 0 };
+    updateFilterBadges();
+    applyFilter('all');
+    $filterBar.style.display = 'flex';
+    $wrap.style.display = 'block';
+  }
+
+  function resetButtons() {
+    taskId = null; taskKind = null;
+    if (es) { es.close(); es = null; }
+    $checkBtn.innerHTML = CHECK_HTML; $runBtn.innerHTML = RUN_HTML;
+    $checkBtn.disabled = false; $runBtn.disabled = false; $viewBtn.disabled = false;
+  }
+
+  function addRow(r, autoScroll) {
+    rowNo++;
+    var bucket = statusBucket(r.status);
+    filterCounts.all++;
+    if (bucket in filterCounts) filterCounts[bucket]++;
+    updateFilterBadges();
+
+    var media = r.saved != null && r.saved !== ''
+      ? (r.saved + (r.already ? ' (+' + r.already + ' existing)' : '') +
+          (r.failed ? ' / <span style="color:#f87171;">' + r.failed + ' failed</span>' : ''))
+      : ((Number(r.photos) || 0) + (Number(r.videos) || 0) + (Number(r.docs) || 0)) + ' found';
+
+    var qtyProd = (r.quantity || r.product)
+      ? '<strong style="color:#4ade80;">' + esc(r.quantity || '–') + '</strong>' +
+        ' <span style="opacity:.45;">|</span> ' + esc(r.product || '–')
+      : '<span style="opacity:.45;">–</span>';
+
+    var tr = document.createElement('tr');
+    tr.dataset.bucket = bucket;
+    tr.style.borderBottom = '1px solid rgba(255,255,255,0.05)';
+    if (activeFilter !== 'all' && bucket !== activeFilter) tr.style.display = 'none';
+    tr.innerHTML =
+      '<td style="padding:5px 8px;">' + rowNo + '</td>' +
+      '<td style="padding:5px 8px; white-space:nowrap;">' + esc(r.phone) +
+        (r.name ? '<br><span style="opacity:.6; font-size:.72rem;">' + esc(r.name) + '</span>' : '') + '</td>' +
+      '<td style="padding:5px 8px; font-size:.74rem;">' + esc(r.order_id || '–') + '</td>' +
+      '<td style="padding:5px 8px;"><span class="code-name">' + esc(r.folder || '–') + '</span></td>' +
+      '<td style="padding:5px 8px; white-space:nowrap;">' + media +
+        (r.panel_count !== '' && r.panel_count != null
+          ? '<br><span style="opacity:.6; font-size:.72rem;">WA count: ' + esc(r.panel_count) + '</span>' : '') + '</td>' +
+      '<td style="padding:5px 8px; color:' + (COLORS[r.status] || '#bbb') + '; font-weight:600;">' + esc(r.status) + '</td>' +
+      '<td style="padding:5px 8px; font-size:.76rem;">' + qtyProd + '</td>' +
+      '<td style="padding:5px 8px; font-size:.74rem; opacity:.85;">' + esc(r.reason) +
+        (r.method ? '<br><span style="opacity:.6;">via ' + esc(r.method) + '</span>' : '') + '</td>';
+    $tbody.appendChild(tr);
+    if (autoScroll !== false) $wrap.scrollTop = $wrap.scrollHeight;
+  }
+
+  function showResult(m) {
+    var r = m.result;
+    if (!r) return;
+    if (r.kind === 'check') {
+      setPill('pill-done', 'Ready');
+      setStatus('<span style="color:#4ade80;">&#10004; WhatsApp is logged in' +
+        (r.me ? ' as +' + esc(r.me) : '') + ' and synced.</span> ' +
+        'Archived chats: <strong>' + r.archived + '</strong> &middot; Orders in FlipkartReport.txt: <strong>' +
+        r.orders + '</strong> &middot; Folders: <strong>' + r.folders + '</strong><br>' +
+        'You can close the browser now and click <em>Run WhatsApp Automation</em>.');
+      return;
+    }
+    setPill(m.stage === 'stopped' ? 'pill-pending' : 'pill-done', m.stage === 'stopped' ? 'Stopped' : 'Done');
+    $summary.style.display = 'block';
+    $summary.innerHTML = (r.dry_run ? '<strong style="color:#fbbf24;">DRY RUN</strong> &middot; ' : '') +
+      'Chats: <strong>' + r.processed + '/' + r.total + '</strong> &middot; ' +
+      (r.unarchive_enabled ? 'Unarchived (done)' : 'Done (kept archived – unarchive off)') +
+      ': <strong style="color:#4ade80;">' + r.done + '</strong> &middot; ' +
+      (r.dry_run ? 'Matched: <strong style="color:#4ade80;">' + r.matched + '</strong> &middot; ' : '') +
+      'Partial: <strong style="color:#fbbf24;">' + r.partial + '</strong> &middot; ' +
+      'Failed (marked unread): <strong style="color:#f87171;">' + (r.failed + r.error) + '</strong> &middot; ' +
+      'Skipped: <strong>' + r.skipped + '</strong> &middot; ' +
+      'Already in report (not opened): <strong>' + (r.already_done || 0) + '</strong> &middot; ' +
+      'Media saved: <strong>' + r.media_saved + '</strong> &middot; ' +
+      r.elapsed + 's<br>Download: <strong>' + esc(METHOD_NAMES[r.method] || r.method) + ' first</strong>' +
+      (r.fallback_enabled ? ' (fallback on)' : ' (no fallback)') + ' &middot; ' +
+      'used media panel: <strong>' + (r.used_ui || 0) + '</strong> &middot; ' +
+      'used WA-JS: <strong>' + (r.used_wpp || 0) + '</strong> &middot; ' +
+      'needed fallback: <strong style="color:#fbbf24;">' + (r.used_fallback || 0) + '</strong>' +
+      '<br>Report: <span class="code-name">' + esc(r.report) + '</span>';
+  }
+
+  // Load existing WhatsAppMediaReport.csv into the same table with filters
+  $viewBtn.addEventListener('click', function () {
+    var base = $base.value.trim();
+    if (!base) { alert('Set and save the Base Folder (ship image folder) first.'); return; }
+    $viewBtn.disabled = true;
+    $viewBtn.textContent = 'Loading…';
+
+    fetch('/flipkart-whatsapp/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base_folder: base })
+    })
+    .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+    .then(function (res) {
+      if (!res.ok || res.data.error) {
+        alert(res.data.error || 'Could not load WhatsAppMediaReport.csv');
+        return;
+      }
+      var d = res.data;
+      var c = d.counts || {};
+      resetTable();
+      (d.rows || []).forEach(function (row) { addRow(row, false); });
+      $wrap.scrollTop = 0;
+      setPill('pill-done', d.total + ' rows');
+      setStatus('Loaded <span class="code-name">' + esc(d.report) + '</span>');
+      $summary.style.display = 'block';
+      $summary.innerHTML =
+        'Total chats: <strong>' + d.total + '</strong> &middot; ' +
+        'Done: <strong style="color:#4ade80;">' + ((c.done || 0) + (c.matched || 0)) + '</strong> &middot; ' +
+        'Partial: <strong style="color:#fbbf24;">' + (c.partial || 0) + '</strong> &middot; ' +
+        'Failed: <strong style="color:#f87171;">' + ((c.failed || 0) + (c.error || 0)) + '</strong> &middot; ' +
+        'Skipped: <strong>' + (c.skipped || 0) + '</strong> &middot; ' +
+        'Media saved: <strong>' + (d.media_saved || 0) + '</strong>';
+    })
+    .catch(function (e) { alert('Request failed: ' + e.message); })
+    .finally(function () {
+      $viewBtn.disabled = !!taskId;
+      $viewBtn.innerHTML = VIEW_HTML;
+    });
+  });
+
+  function openRunDialog(base) {
+    var limit = parseInt($limit.value, 10) || 0;
+    dlgBody = { base_folder: base, dry_run: $dryRun.checked, reprocess: $reproc.checked, limit: limit };
+    var method = localStorage.getItem('fkoWaMethod') === 'wpp' ? 'wpp' : 'ui';
+    document.querySelector('input[name="fkoWaDlgMethod"][value="' + method + '"]').checked = true;
+    $dlgFb.checked = localStorage.getItem('fkoWaFallback') !== '0';
+    $dlgInfo.innerHTML = 'Base folder: <span class="code-name">' + esc(base) + '</span><br>' +
+      'Chats: <strong>' + (limit ? 'first ' + limit : 'all archived') + '</strong>' +
+      (dlgBody.reprocess ? ' (including chats already in the report)' : ' (chats already in the report are skipped)') +
+      (dlgBody.dry_run ? '<br><strong style="color:#4ade80;">DRY RUN</strong> – nothing is saved, unarchived or marked unread.' : '');
+    $dlgWarn.textContent = dlgBody.dry_run ? '' : (unarchiveOn
+      ? 'Matched chats are saved and UNARCHIVED, the rest are MARKED UNREAD.'
+      : 'Matched chats are saved but stay ARCHIVED (unarchive is switched off in the code); the rest are MARKED UNREAD.');
+    $dlg.style.display = 'flex';
+  }
+
+  var unarchiveOn = false;
+  fetch('/flipkart-whatsapp/config')
+    .then(function (r) { return r.json(); })
+    .then(function (d) { unarchiveOn = !!d.unarchive_enabled; })
+    .catch(function () {});
+
+  function closeRunDialog() { $dlg.style.display = 'none'; dlgBody = null; }
+
+  document.getElementById('fkoWaDlgCancel').addEventListener('click', closeRunDialog);
+  $dlg.addEventListener('click', function (e) { if (e.target === $dlg) closeRunDialog(); });
+  document.getElementById('fkoWaDlgStart').addEventListener('click', function () {
+    if (!dlgBody) return;
+    var body = dlgBody;
+    body.method = document.querySelector('input[name="fkoWaDlgMethod"]:checked').value;
+    body.fallback = $dlgFb.checked;
+    localStorage.setItem('fkoWaMethod', body.method);
+    localStorage.setItem('fkoWaFallback', body.fallback ? '1' : '0');
+    closeRunDialog();
+    resetTable();
+    $summary.style.display = 'none';
+    launch('run', body);
+  });
+
+  function start(kind) {
+    if (taskId) {
+      fetch('/flipkart-whatsapp/stop/' + encodeURIComponent(taskId), { method: 'POST' });
+      (kind === 'check' ? $checkBtn : $runBtn).disabled = true;
+      setStatus('Stopping after the current chat…');
+      return;
+    }
+    var base = $base.value.trim();
+    if (!base) { alert('Set and save the Base Folder (ship image folder) first.'); return; }
+    if (kind === 'run') { openRunDialog(base); return; }
+    launch(kind, { base_folder: base });
+  }
+
+  function launch(kind, body) {
+    $checkBtn.disabled = true; $runBtn.disabled = true; $viewBtn.disabled = true;
+    setPill('pill-running', kind === 'check' ? 'Checking' : 'Running');
+    setStatus('Starting…');
+
+    fetch('/flipkart-whatsapp/' + kind, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (d.error) { setPill('pill-pending', 'Error'); setStatus('<span style="color:#f87171;">' + esc(d.error) + '</span>'); resetButtons(); return; }
+      taskId = d.task_id; taskKind = kind;
+      var $btn = kind === 'check' ? $checkBtn : $runBtn;
+      $btn.disabled = false; $btn.innerHTML = '&#9632; Stop';
+      es = new EventSource('/flipkart-whatsapp/progress/' + encodeURIComponent(taskId));
+      es.onmessage = function (ev) {
+        var m = JSON.parse(ev.data);
+        if (m.error) {
+          setPill('pill-pending', 'Error');
+          setStatus('<span style="color:#f87171;">Error: ' + esc(m.error) + '</span>');
+        } else if (m.detail && !m.done) {
+          setStatus((m.needs_login ? '<strong style="color:#fbbf24;">' : '') +
+                    (m.pct ? m.pct + '% — ' : '') + esc(m.detail) + (m.needs_login ? '</strong>' : ''));
+        } else if (m.done && m.stage === 'stopped' && !m.result) {
+          setPill('pill-pending', 'Stopped'); setStatus('Stopped.');
+        }
+        if (m.chat) addRow(m.chat);
+        if (m.done) {
+          if (m.result) {
+            if (m.result.kind === 'run' && !m.error) setStatus(esc(m.detail || 'Done.'));
+            showResult(m);
+            if (m.error) setPill('pill-pending', 'Error');
+          }
+          resetButtons();
+        }
+      };
+      es.onerror = function () {
+        setStatus('<span style="color:#f87171;">Lost connection to the progress stream.</span>');
+        resetButtons();
+      };
+    })
+    .catch(function (e) { setStatus('<span style="color:#f87171;">Request failed: ' + esc(e.message) + '</span>'); resetButtons(); });
+  }
+
+  $checkBtn.addEventListener('click', function () {
+    if (taskId && taskKind !== 'check') return;
+    start('check');
+  });
+  $runBtn.addEventListener('click', function () {
+    if (taskId && taskKind !== 'run') return;
+    start('run');
+  });
 })();
 </script>
 </body>
