@@ -2004,6 +2004,15 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
                        style="width:80px; padding:6px 8px;" title="0 = all archived chats">
     </label>
     <label style="font-size:.82rem; color:#bbb; display:flex; align-items:center; gap:6px;"
+           title="Parallel WhatsApp Web browser windows (each uses 1 Linked Device slot; 2 recommended for 16 GB RAM)">
+      Browsers
+      <select id="fkoWaBrowsers" class="form-input" style="width:70px; padding:6px 8px;">
+        <option value="1">1</option>
+        <option value="2" selected>2</option>
+        <option value="3">3</option>
+      </select>
+    </label>
+    <label style="font-size:.82rem; color:#bbb; display:flex; align-items:center; gap:6px;"
            title="Only detect and report — nothing is saved, unarchived or marked unread">
       <input type="checkbox" id="fkoWaDryRun"> Dry run
     </label>
@@ -7313,6 +7322,14 @@ $saveFolder.addEventListener('click', function() {
   var $runBtn     = document.getElementById('fkoWaRunBtn');
   var $viewBtn    = document.getElementById('fkoWaViewReportBtn');
   var $limit      = document.getElementById('fkoWaLimit');
+  var $browsers   = document.getElementById('fkoWaBrowsers');
+  var savedBrowsers = localStorage.getItem('fkoWaBrowsers');
+  if (savedBrowsers && $browsers) $browsers.value = savedBrowsers;
+  if ($browsers) {
+    $browsers.addEventListener('change', function () {
+      localStorage.setItem('fkoWaBrowsers', $browsers.value);
+    });
+  }
   var $dryRun     = document.getElementById('fkoWaDryRun');
   var $reproc     = document.getElementById('fkoWaReprocess');
   var $dlg        = document.getElementById('fkoWaDialog');
@@ -7437,13 +7454,15 @@ $saveFolder.addEventListener('click', function() {
   function showResult(m) {
     var r = m.result;
     if (!r) return;
-    if (r.kind === 'check') {
+  if (r.kind === 'check') {
       setPill('pill-done', 'Ready');
       setStatus('<span style="color:#4ade80;">&#10004; WhatsApp is logged in' +
-        (r.me ? ' as +' + esc(r.me) : '') + ' and synced.</span> ' +
+        (r.me ? ' as +' + esc(r.me) : '') + ' and synced' +
+        (r.browsers_total > 1 ? ' (' + r.browsers_ready + '/' + r.browsers_total + ' browsers ready)' : '') +
+        '.</span> ' +
         'Archived chats: <strong>' + r.archived + '</strong> &middot; Orders in FlipkartReport.txt: <strong>' +
         r.orders + '</strong> &middot; Folders: <strong>' + r.folders + '</strong><br>' +
-        'You can close the browser now and click <em>Run WhatsApp Automation</em>.');
+        'You can close the browser(s) now and click <em>Run WhatsApp Automation</em>.');
       return;
     }
     setPill(m.stage === 'stopped' ? 'pill-pending' : 'pill-done', m.stage === 'stopped' ? 'Stopped' : 'Done');
@@ -7508,13 +7527,16 @@ $saveFolder.addEventListener('click', function() {
   });
 
   function openRunDialog(base) {
-    var limit = parseInt($limit.value, 10) || 0;
-    dlgBody = { base_folder: base, dry_run: $dryRun.checked, reprocess: $reproc.checked, limit: limit };
+var limit = parseInt($limit.value, 10) || 0;
+    var browsers = ($browsers ? parseInt($browsers.value, 10) : 2) || 2;
+    dlgBody = { base_folder: base, dry_run: $dryRun.checked, reprocess: $reproc.checked,
+                limit: limit, browsers: browsers };
     var method = localStorage.getItem('fkoWaMethod') === 'wpp' ? 'wpp' : 'ui';
     document.querySelector('input[name="fkoWaDlgMethod"][value="' + method + '"]').checked = true;
     $dlgFb.checked = localStorage.getItem('fkoWaFallback') !== '0';
     $dlgInfo.innerHTML = 'Base folder: <span class="code-name">' + esc(base) + '</span><br>' +
       'Chats: <strong>' + (limit ? 'first ' + limit : 'all archived') + '</strong>' +
+      ' &middot; Browsers: <strong>' + browsers + '</strong>' +
       (dlgBody.reprocess ? ' (including chats already in the report)' : ' (chats already in the report are skipped)') +
       (dlgBody.dry_run ? '<br><strong style="color:#4ade80;">DRY RUN</strong> – nothing is saved, unarchived or marked unread.' : '');
     $dlgWarn.textContent = dlgBody.dry_run ? '' : (unarchiveOn

@@ -1,5 +1,6 @@
 import base64
 import csv
+import ctypes
 import hashlib
 import io
 import json
@@ -16,7 +17,6 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 
 from flask import Blueprint, Response, jsonify, request
 
@@ -54,7 +54,13 @@ PANEL_COUNT_TIMEOUT_SEC = 3.0
 MAX_MEDIA_PER_CHAT = 1500
 OCR_MAX_WIDTH = 900         # screenshots are OCR'd at this width (fast + readable)
 OCR_TILE_HEIGHT = 2000      # very tall (scrolling) screenshots are OCR'd in tiles
-OCR_WORKERS = max(2, min(6, (os.cpu_count() or 4) // 3))
+OCR_WORKERS = max(4, min(6, (os.cpu_count() or 8) // 2))
+MAX_BROWSER_WORKERS = 3
+DEFAULT_BROWSER_WORKERS = 2
+# Proactively replace the WhatsApp Web tab to flush leaked Blob/ZIP & Store RAM
+RECYCLE_AFTER_CHATS = 10
+RECYCLE_AFTER_FILES = 200
+MAX_CRASH_RETRIES = 2
 
 
 # Read once by WA-JS when it loads (same settings as the Chrome extension).
@@ -519,8 +525,6 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
     const root = galleryRoot();
     return !!e && (t.contains(e) || e.contains(t) || (!!root && root.contains(e)));
   }
-
-
 
   function galleryRoot() {
     const t = leafText(/^docs$/i, true) || leafText(/^media$/i, true);
@@ -1193,7 +1197,38 @@ def _processed_chats(base: Path) -> set[str]:
     return keys
 
 
-# ── Browser ─────────────────────────────────────────────────────────
+# ── Browser & Parallel Browser Slots ────────────────────────────────
+
+def _browser_data_dir(slot: int) -> Path:
+    if slot <= 1:
+        return BROWSER_DATA_DIR
+    return Path(__file__).parent / f".whatsapp_browser_data_{slot}"
+
+
+def _screen_size() -> tuple[int, int]:
+    try:
+        u32 = ctypes.windll.user32
+        sw, sh = int(u32.GetSystemMetrics(0)), int(u32.GetSystemMetrics(1))
+        if sw >= 800 and sh >= 600:
+            return sw, sh
+    except Exception:
+        pass
+    return 1920, 1080
+
+
+def _window_rect(slot: int, total: int) -> tuple[int, int, int, int] | None:
+    """Side-by-side desktop window layout for parallel runs so WhatsApp keeps
+    its multi-pane layout and Media Panel fully rendered."""
+    if total <= 1:
+        return None
+    sw, sh = _screen_size()
+    # Keep at least 860px width so WhatsApp Web stays in desktop layout
+    w = max(860, sw // total)
+    h = max(700, sh - 48)
+    step = sw // total
+    x = min((slot - 1) * step, max(0, sw - w))
+    return (x, 0, w, h)
+
 
 def _allow_multiple_downloads(data_dir: Path) -> None:
     """Pre-allow 'download multiple files' in the profile (browser not running),
@@ -1215,14 +1250,18 @@ def _allow_multiple_downloads(data_dir: Path) -> None:
 
 class WhatsAppBrowser:
     """Headed Chromium (or Chrome / Edge) with a persistent profile so the
-    WhatsApp Web login is kept.  Only used from the worker thread."""
+    WhatsApp Web login is kept.  Bound to a single slot thread."""
 
-    def __init__(self, data_dir: Path = BROWSER_DATA_DIR):
+    def __init__(self, data_dir: Path = BROWSER_DATA_DIR, slot: int = 1):
         self.data_dir = Path(data_dir)
+        self.slot = slot
         self.pw = None
         self.context = None
+        self._last_window_rect: tuple[int, int, int, int] | None = None
 
-    def page(self):
+    def page(self, window_rect: tuple[int, int, int, int] | None = None):
+        if window_rect is not None:
+            self._last_window_rect = window_rect
         if self.context is not None:
             try:
                 pages = [p for p in self.context.pages if not p.is_closed()]
@@ -1235,6 +1274,25 @@ class WhatsAppBrowser:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         _allow_multiple_downloads(self.data_dir)
         self.pw = sync_playwright().start()
+        args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-dev-shm-usage",
+            "--disable-gpu-shader-disk-cache",
+            "--disk-cache-size=104857600",
+            "--js-flags=--max-old-space-size=4096",
+        ]
+        rect = window_rect if window_rect is not None else self._last_window_rect
+        if rect is not None:
+            x, y, w, h = rect
+            args.extend([f"--window-position={x},{y}", f"--window-size={w},{h}"])
+        else:
+            args.append("--start-maximized")
+
         last_exc = None
         for channel in ("chromium", "chrome", "msedge"):
             try:
@@ -1243,26 +1301,42 @@ class WhatsAppBrowser:
                     headless=False,
                     no_viewport=True,
                     bypass_csp=True,    # lets WA-JS be injected as a script tag
-                    args=[
-                        "--start-maximized",
-                        "--disable-blink-features=AutomationControlled",
-                        "--no-first-run",
-                        "--no-default-browser-check",
-                    ],
+                    args=args,
                     ignore_default_args=["--enable-automation"],
                     channel=channel,
                 )
                 break
             except Exception as exc:
                 last_exc = exc
-                log.warning("Could not launch %s: %s", channel, str(exc).splitlines()[0])
+                log.warning("[B%d] Could not launch %s: %s",
+                            self.slot, channel, str(exc).splitlines()[0])
         else:
             self.close()
             raise last_exc
         self.context.add_init_script(script=WPP_CONFIG_JS)
-        log.info("Browser launched (profile %s)", self.data_dir)
+        log.info("[B%d] Browser launched (profile %s)", self.slot, self.data_dir)
         pages = self.context.pages
         return pages[0] if pages else self.context.new_page()
+
+    def reset_page(self, old_page=None, window_rect: tuple[int, int, int, int] | None = None):
+        """Open a fresh renderer tab first, then close the old/crashed tab to
+        immediately release 100% of WhatsApp Web's leaked memory."""
+        rect = window_rect if window_rect is not None else self._last_window_rect
+        if self.context is None:
+            return self.page(window_rect=rect)
+        try:
+            new_p = self.context.new_page()
+            for p in list(self.context.pages):
+                if p is not new_p:
+                    try:
+                        if not p.is_closed():
+                            p.close()
+                    except Exception:
+                        pass
+            return new_p
+        except Exception:
+            self.close()
+            return self.page(window_rect=rect)
 
     def close(self):
         for obj, fn in ((self.context, "close"), (self.pw, "stop")):
@@ -1273,6 +1347,68 @@ class WhatsAppBrowser:
                     pass
         self.context = None
         self.pw = None
+
+
+class _BrowserSlot:
+    """Dedicated thread owning one Playwright WhatsAppBrowser instance so sync
+    Playwright objects never cross threads and stay reusable across runs."""
+
+    def __init__(self, slot: int):
+        self.slot = slot
+        self.browser = WhatsAppBrowser(_browser_data_dir(slot), slot=slot)
+        self._q: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(
+            target=self._loop, daemon=True, name=f"fkwa-browser-{slot}")
+        self._thread.start()
+
+    def _loop(self):
+        while True:
+            fn, done_evt, box = self._q.get()
+            try:
+                box["value"] = fn(self.browser)
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                done_evt.set()
+
+    def submit(self, fn):
+        done_evt = threading.Event()
+        box: dict = {}
+        self._q.put((fn, done_evt, box))
+        return done_evt, box
+
+
+_slot_lock = threading.Lock()
+_browser_slots: dict[int, _BrowserSlot] = {}
+
+
+def _get_browser_slot(slot: int) -> _BrowserSlot:
+    with _slot_lock:
+        if slot not in _browser_slots:
+            _browser_slots[slot] = _BrowserSlot(slot)
+        return _browser_slots[slot]
+
+
+def _gc_page(browser: WhatsAppBrowser, page) -> None:
+    """Trigger V8 garbage collection between chats to free ZIP/Blob buffers."""
+    if browser.context is None or page is None or page.is_closed():
+        return
+    try:
+        cdp = browser.context.new_cdp_session(page)
+        try:
+            cdp.send("HeapProfiler.collectGarbage")
+        finally:
+            cdp.detach()
+    except Exception:
+        pass
+
+
+def _is_crashed_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(k in msg for k in (
+        "target crashed", "page crashed", "out of memory",
+        "target closed", "session closed", "execution context was destroyed",
+    ))
 
 
 def _click_use_here(page) -> None:
@@ -1293,10 +1429,11 @@ def _goto_whatsapp(page) -> None:
         log.warning("Navigation issue: %s", str(exc).splitlines()[0])
 
 
-def _ensure_whatsapp(browser, page, q, task_id):
+def _ensure_whatsapp(browser, page, q, task_id, label: str = ""):
     """Open WhatsApp Web, inject WA-JS and wait for login + sync.
-    Returns (page, status) — page may be a new tab if the old one was closed —
+    Returns (page, status) — page may be a new tab if the old one crashed —
     or (page, None) on timeout / stop."""
+    prefix = f"[{label}] " if label else ""
     _goto_whatsapp(page)
     asked_login = False
     last_note = None
@@ -1306,18 +1443,21 @@ def _ensure_whatsapp(browser, page, q, task_id):
         if _is_stopped(task_id):
             return page, None
         if page.is_closed():
-            # The user closed the browser window: treat it as cancel.
-            log.info("WhatsApp tab was closed")
+            log.info("%sWhatsApp tab was closed", prefix)
             return page, None
         try:
             st = page.evaluate(STATUS_JS)
-        except Exception:
+        except Exception as exc:
+            if _is_crashed_error(exc):
+                log.warning("%sTab crashed while loading WhatsApp — opening fresh tab", prefix)
+                page = browser.reset_page(page)
+                _goto_whatsapp(page)
             time.sleep(1)       # page is navigating / reloading
             continue
 
         if not st.get("wpp"):
             if not st.get("isWhatsApp"):
-                note = (f"The browser shows '{st.get('title') or 'another page'}' instead of "
+                note = (f"{prefix}The browser shows '{st.get('title') or 'another page'}' instead of "
                         "WhatsApp Web — complete it in the browser window (network / proxy "
                         "warning, etc.)…")
                 if note != last_note:
@@ -1331,7 +1471,12 @@ def _ensure_whatsapp(browser, page, q, task_id):
                 if page.evaluate("document.readyState") != "loading":
                     page.add_script_tag(path=str(WA_JS_PATH))
             except Exception as exc:
-                log.warning("WA-JS injection retry: %s", str(exc).splitlines()[0])
+                if _is_crashed_error(exc):
+                    log.warning("%sTab crashed during WA-JS inject — opening fresh tab", prefix)
+                    page = browser.reset_page(page)
+                    _goto_whatsapp(page)
+                else:
+                    log.warning("%sWA-JS injection retry: %s", prefix, str(exc).splitlines()[0])
             time.sleep(1)
             continue
 
@@ -1343,12 +1488,12 @@ def _ensure_whatsapp(browser, page, q, task_id):
             if not asked_login:
                 asked_login = True
                 _emit(q, stage="login", pct=0, done=False, needs_login=True,
-                      detail="Scan the QR code in the browser window with WhatsApp on your "
+                      detail=f"{prefix}Scan the QR code in the browser window with WhatsApp on your "
                              "phone (Linked devices → Link a device)...")
             if time.time() > login_deadline:
                 return page, None
         else:
-            note = "Loading WhatsApp…" if stage == "loading" else "WhatsApp is syncing chats…"
+            note = f"{prefix}Loading WhatsApp…" if stage == "loading" else f"{prefix}WhatsApp is syncing chats…"
             if note != last_note:
                 _emit(q, stage="whatsapp", pct=0, done=False, detail=note)
                 last_note = note
@@ -1357,15 +1502,23 @@ def _ensure_whatsapp(browser, page, q, task_id):
     return page, None
 
 
-def _ensure_helper(browser, page, q, task_id):
-    """Returns the (possibly new) page when WhatsApp + helper are usable, else None."""
-    try:
-        if not page.is_closed() and page.evaluate(
-                "() => !!(window.__fkwa && window.__fkwa.v === 4 && window.WPP && window.WPP.isReady)"):
-            return page
-    except Exception:
-        pass
-    page, st = _ensure_whatsapp(browser, page, q, task_id)
+def _ensure_helper(browser, page, q, task_id, label: str = "",
+                   force_reset: bool = False,
+                   window_rect: tuple[int, int, int, int] | None = None):
+    """Returns a healthy page with WhatsApp + helper ready, replacing the tab
+    if the renderer crashed (Aw, Snap! / Out of Memory) or recycling was requested."""
+    if not force_reset:
+        try:
+            if not page.is_closed() and page.evaluate(
+                    "() => !!(window.__fkwa && window.__fkwa.v === 4 && window.WPP && window.WPP.isReady)"):
+                return page
+        except Exception as exc:
+            if _is_crashed_error(exc):
+                force_reset = True
+
+    if force_reset or page is None or page.is_closed():
+        page = browser.reset_page(page, window_rect=window_rect)
+    page, st = _ensure_whatsapp(browser, page, q, task_id, label=label)
     return page if st is not None else None
 
 
@@ -1445,18 +1598,18 @@ def _read_panel_count(page) -> int | None:
         if cur is not None and cur == prev:
             return cur
         prev = cur
-        _ui_wait(page, 300)
+        _ui_wait(page, 250)
     return value if value is not None else prev
 
 
 def _close_side_panels(page) -> None:
     for _ in range(3):
         try:
-            if not page.evaluate("() => !!(window.__fkui  && (window.__fkui.infoOpen() || "
-                                 "window.__fkui.galleryOpen() ||  window.__fkui.selectedCount()))"):
+            if not page.evaluate("() => !!(window.__fkui && (window.__fkui.infoOpen() || "
+                                 "window.__fkui.galleryOpen() || window.__fkui.selectedCount()))"):
                 return
             page.keyboard.press("Escape")
-            _ui_wait(page, 250)
+            _ui_wait(page, 200)
         except Exception:
             return
 
@@ -1465,11 +1618,11 @@ def _ui_selected(page) -> int:
     return int(page.evaluate("() => window.__fkui.selectedCount()") or 0)
 
 
-def _ui_wait_count(page, before: int, timeout_ms: int = 1500) -> int:
+def _ui_wait_count(page, before: int, timeout_ms: int = 1200) -> int:
     waited = 0
     while waited < timeout_ms:
-        _ui_wait(page, 60)
-        waited += 60
+        _ui_wait(page, 35)
+        waited += 35
         n = _ui_selected(page)
         if n != before:
             return n
@@ -1517,18 +1670,39 @@ def _ui_click_tab(page, name: str) -> bool:
     if not pos:
         return False
     page.mouse.click(pos["x"], pos["y"])
-    _ui_wait(page, 600)
+    _ui_wait(page, 500)
     return True
 
 
 def _ui_toggle(page, kind: str, it: dict) -> str:
     """Tick one tile / document row.  Returns an error text or ''."""
     before = _ui_selected(page)
+
+    # Fast path: once selection mode is already active, clicking the tile/row
+    # directly toggles it without needing hover + checkbox DOM polling.
+    if before > 0:
+        page.mouse.click(it["x"], it["y"])
+        after = _ui_wait_count(page, before, timeout_ms=700)
+        if after == before + 1:
+            return ""
+        if after == before - 1:                 # already ticked — restore tick
+            page.mouse.click(it["x"], it["y"])
+            _ui_wait_count(page, after, timeout_ms=700)
+            return ""
+        if not page.evaluate("() => window.__fkui.galleryOnTop()"):
+            page.keyboard.press("Escape")       # photo / document viewer opened
+            _ui_wait(page, 400)
+            if not page.evaluate("() => window.__fkui.galleryOnTop()"):
+                return "the media panel was closed by a click"
+            if _ui_selected(page) != before:
+                return "the selection was lost"
+
+    # Initial selection (before == 0) or fallback if direct click did not toggle
     page.mouse.move(it["x"], it["y"])           # the tick box appears on hover
     cb = None
-    polls = 6 if before == 0 else 2
+    polls = 6 if before == 0 else 3
     for _ in range(polls):
-        _ui_wait(page, 90)
+        _ui_wait(page, 85)
         cb = page.evaluate("(r) => window.__fkui.checkboxIn(r[0], r[1], r[2], r[3])",
                            [it["left"], it["top"], it["w"], it["h"]])
         if cb:
@@ -1541,7 +1715,7 @@ def _ui_toggle(page, kind: str, it: dict) -> str:
     elif kind == "media" and before == 0:
         spots.append((it["left"] + 16, it["top"] + 16))  # top-left tick box of a tile
     if before > 0:
-        spots.append((it["x"], it["y"]))        # in selection mode a click toggles
+        spots.append((it["x"], it["y"]))
     for x, y in spots:
         page.mouse.click(x, y)
         after = _ui_wait_count(page, before)
@@ -1564,7 +1738,7 @@ def _ui_toggle(page, kind: str, it: dict) -> str:
 def _ui_select_all(page, kind: str, ctx: dict, tab: str) -> tuple[int, str]:
     """Scroll through the tab from the top, ticking every item (manual way)."""
     page.evaluate("() => window.__fkui.scroll('top')")
-    _ui_wait(page, 400)
+    _ui_wait(page, 350)
     done: set[str] = set()
     at_bottom = False
     bottom_checks = 0
@@ -1591,7 +1765,7 @@ def _ui_select_all(page, kind: str, ctx: dict, tab: str) -> tuple[int, str]:
                 return -1, err
         if at_bottom and not new:
             # Wait briefly in case WhatsApp is lazy-loading older rows
-            _ui_wait(page, 500)
+            _ui_wait(page, 450)
             chk = page.evaluate("() => window.__fkui.scroll('check')")
             h = chk.get("scrollHeight", 0)
             if h > last_height and not chk.get("atBottom"):
@@ -1605,7 +1779,7 @@ def _ui_select_all(page, kind: str, ctx: dict, tab: str) -> tuple[int, str]:
             continue
         bottom_checks = 0
         st = page.evaluate("() => window.__fkui.scroll('down')")
-        _ui_wait(page, 300)
+        _ui_wait(page, 220)
         at_bottom = bool(st.get("atBottom"))
         last_height = st.get("scrollHeight", last_height)
         ctx["progress"](f"{tab} tab: {_ui_selected(page)} ticked")
@@ -1738,13 +1912,21 @@ def _ui_download_all(page, dest: Path, ctx: dict, panel: int | None = None,
 def _ui_debug(page, ctx: dict, phone: str, error: str = "") -> str:
     """Screenshot when the media panel could not be used (max a few per run)."""
     state = ctx["run_state"]
-    if state["debug_left"] <= 0:
-        return ""
-    state["debug_left"] -= 1
+    lock = state.get("lock")
+    if lock:
+        with lock:
+            if state["debug_left"] <= 0:
+                return ""
+            state["debug_left"] -= 1
+    else:
+        if state["debug_left"] <= 0:
+            return ""
+        state["debug_left"] -= 1
     try:
         UI_DEBUG_DIR.mkdir(exist_ok=True)
         digits = re.sub(r"\D", "", phone)[-10:] or "chat"
-        path = UI_DEBUG_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_{digits}.png"
+        slot_tag = f"_B{ctx.get('slot', 1)}"
+        path = UI_DEBUG_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_{digits}{slot_tag}.png"
         page.screenshot(path=str(path))
         try:
             dump = page.evaluate("() => window.__fkui.dumpRight()")
@@ -1758,7 +1940,7 @@ def _ui_debug(page, ctx: dict, phone: str, error: str = "") -> str:
         return ""
 
 
-# ── Per-chat processing ────────────────────────────────────────────
+# ── Per-chat Stage 1 (Browser download) & Stage 2 (OCR + Save) ─────
 
 _WA_NAME_TS_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2}) at (\d{1,2})\.(\d{2})\.(\d{2})")
 
@@ -1825,52 +2007,82 @@ def _wpp_files(page, items, dest: Path, ctx) -> tuple[list[dict], list[str]]:
     return files, failed
 
 
-def _process_chat(page, chat: dict, ctx: dict) -> dict:
-    index: OrderIndex = ctx["index"]
-    dry_run = ctx["dry_run"]
+def _open_chat_on_page(page, chat: dict, phone_display: str, progress_cb) -> tuple[str, dict]:
+    """Open a chat on a linked device. Tries chat['id'] first, then falls back
+    to <phone>@c.us in case @lid differs across linked devices."""
+    eff_id = chat["id"]
+    opened = page.evaluate("(id) => window.__fkwa.open(id)", eff_id)
+    if opened.get("ok"):
+        return eff_id, opened
+
+    log.warning("%s: chat did not open (%s) — retrying", phone_display, opened.get("error"))
+    _close_side_panels(page)
+    page.keyboard.press("Escape")
+    _ui_wait(page, 600)
+    progress_cb("opening chat (2nd try)")
+    opened = page.evaluate("(id) => window.__fkwa.open(id)", eff_id)
+    if opened.get("ok"):
+        return eff_id, opened
+
+    digits = re.sub(r"\D", "", chat.get("phone") or "")
+    alt_id = f"{digits}@c.us" if digits else ""
+    if alt_id and alt_id != eff_id:
+        progress_cb("opening chat via phone id")
+        opened2 = page.evaluate("(id) => window.__fkwa.open(id)", alt_id)
+        if opened2.get("ok"):
+            return alt_id, opened2
+    return eff_id, opened
+
+
+def _drain_actions(page, action_q: queue.Queue, fallback_q: queue.Queue, slot: int) -> None:
+    """Execute queued WhatsApp post-actions (markUnread / unarchive) safely
+    between chats on this browser thread."""
+    if page is None or page.is_closed():
+        return
+    for q_src in (action_q, fallback_q):
+        while True:
+            try:
+                eff_id, action, phone = q_src.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                _close_side_panels(page)
+                if action == "unarchive":
+                    page.evaluate("(id) => window.__fkwa.unarchive(id)", eff_id)
+                elif action == "unread":
+                    page.evaluate("(id) => window.__fkwa.markUnread(id)", eff_id)
+            except Exception as exc:
+                log.warning("[B%d] Deferred %s failed for %s: %s",
+                            slot, action, phone, str(exc).splitlines()[0])
+
+
+def _download_chat(page, chat: dict, ctx: dict) -> dict:
+    """Stage 1 (runs on a Playwright browser thread):
+    Open chat, read panel count, scan messages, download all media into tmp,
+    close side panels & chat, and hand off payload to background OCR/Save."""
     row = {"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
            "phone": _fmt_phone(chat), "name": chat.get("pushname") or chat.get("title") or "",
            "status": "", "action": "none", "order_id": "", "folder": "", "reason": "",
            "method": "", "chat_id": chat["id"]}
 
-    def finish(status: str, reason: str = "", ok: bool = False) -> dict:
-        row["status"], row["reason"] = status, reason
-        _close_side_panels(page)
-        if dry_run:
-            row["action"] = "none (dry run)"
-        elif ok and not UNARCHIVE_ON_SUCCESS:
-            page.evaluate("(id) => window.__fkwa.close(id)", chat["id"])
-            row["action"] = "kept archived (unarchive off)"
-        elif ok:
-            done = page.evaluate("(id) => window.__fkwa.unarchive(id)", chat["id"])
-            row["action"] = "unarchived" if done else "unarchive failed"
-        else:
-            page.evaluate("(id) => window.__fkwa.markUnread(id)", chat["id"])
-            row["action"] = "marked unread"
-        return row
-
     if chat.get("isGroup"):
         row.update(status="skipped", reason="Group / broadcast chat")
-        return row
+        return {"kind": "immediate", "row": row}
 
     # 1. open the chat, scroll to its first message, open contact info
     ctx["progress"]("opening chat")
-    opened = page.evaluate("(id) => window.__fkwa.open(id)", chat["id"])
+    eff_id, opened = _open_chat_on_page(page, chat, row["phone"], ctx["progress"])
     if not opened.get("ok"):
-        log.warning("%s: chat did not open (%s) — retrying", row["phone"], opened.get("error"))
-        _close_side_panels(page)
-        page.keyboard.press("Escape")         # close any popup in the way
-        _ui_wait(page, 800)
-        ctx["progress"]("opening chat (2nd try)")
-        opened = page.evaluate("(id) => window.__fkwa.open(id)", chat["id"])
-        if not opened.get("ok"):
-            raise RuntimeError(f"WhatsApp did not open this chat ({opened.get('error')})")
+        raise RuntimeError(f"WhatsApp did not open this chat ({opened.get('error')})")
+
     page.evaluate(UI_JS)
-    _ui_wait(page, 400)
+    _ui_wait(page, 350)
     ctx["progress"]("scrolling to the top of the chat")
     try:
         page.evaluate("() => window.__fkui.scrollChatTop(20000)")
     except Exception as exc:
+        if _is_crashed_error(exc):
+            raise
         log.warning("Scroll to top failed: %s", str(exc).splitlines()[0])
     ctx["progress"]("opening contact info")
     panel = _read_panel_count(page) if _open_contact_info(page) else None
@@ -1889,17 +2101,17 @@ def _process_chat(page, chat: dict, ctx: dict) -> dict:
     def wpp_total(s) -> int:
         return len(pick(s)) + (s["counts"]["links"] or 0)
 
-    scan = page.evaluate("(id) => window.__fkwa.scan(id)", chat["id"])
+    scan = page.evaluate("(id) => window.__fkwa.scan(id)", eff_id)
     for _ in range(3):
         if panel is None or wpp_total(scan) >= panel:
             break
         _ui_wait(page, 1500)        # messages still arriving from the phone
-        scan = page.evaluate("(id) => window.__fkwa.scan(id)", chat["id"])
+        scan = page.evaluate("(id) => window.__fkwa.scan(id)", eff_id)
 
     items = pick(scan)
     lists_info = f"index {len(scan['itemsIndex'])} / chat {len(scan['itemsFull'])}"
-    log.info("%s: WhatsApp panel %s, media lists: %s, chat ids %s", row["phone"], panel,
-             lists_info, scan.get("chatIds"))
+    log.info("[B%d] %s: WhatsApp panel %s, media lists: %s, chat ids %s",
+             ctx["slot"], row["phone"], panel, lists_info, scan.get("chatIds"))
     if len(items) > MAX_MEDIA_PER_CHAT:
         raise RuntimeError(f"{len(items)} media found for one chat ({lists_info}) — "
                            "looks wrong, skipped to be safe")
@@ -1912,14 +2124,6 @@ def _process_chat(page, chat: dict, ctx: dict) -> dict:
     row["docs"] = exp_docs
     row["own"] = sum(1 for it in items if it["fromMe"])
 
-    own_finder = OrderIdFinder(index)
-    finder = OrderIdFinder(index)
-    for t in scan["texts"]:
-        if t["fromMe"]:
-            own_finder.add_text(t["text"], source="your message", od_only=True)
-        else:
-            finder.add_text(t["text"])
-
     max_exp_docs = max(
         sum(1 for it in lst if it["kind"] == "document")
         for lst in (scan["itemsIndex"], scan["itemsFull"])
@@ -1927,14 +2131,14 @@ def _process_chat(page, chat: dict, ctx: dict) -> dict:
 
     tmp = Path(tempfile.mkdtemp(prefix="fkwa_"))
     try:
-        # 3. download: chosen method first, the other one as fallback (optional)
         def try_ui() -> dict:
             res = _ui_download_all(page, tmp / "ui", ctx,
                                    panel=panel, links=links, exp_docs=max_exp_docs)
 
             if not res["ok"] and not _is_stopped(ctx["task_id"]):
                 shot = _ui_debug(page, ctx, row["phone"], res["error"])   # before closing
-                log.warning("%s: media panel: %s %s", row["phone"], res["error"], shot)
+                log.warning("[B%d] %s: media panel: %s %s",
+                            ctx["slot"], row["phone"], res["error"], shot)
 
             _close_side_panels(page)
             if not res["ok"]:
@@ -1943,8 +2147,8 @@ def _process_chat(page, chat: dict, ctx: dict) -> dict:
             files = [{"path": p, "name": p.name, "mime": mimetypes.guess_type(p.name)[0] or "",
                       "own": _sent_by_me(p.name, items), "sha": _sha1(p)} for p in res["files"]]
             if (res["media"], res["docs"]) != (exp_media, exp_docs):
-                log.info("%s: media panel ticked %d media + %d docs (WA-JS lists %d + %d, panel %s) — keeping media panel",
-                         row["phone"], res["media"], res["docs"], exp_media, exp_docs, panel)
+                log.info("[B%d] %s: media panel ticked %d media + %d docs (WA-JS lists %d + %d, panel %s) — keeping media panel",
+                         ctx["slot"], row["phone"], res["media"], res["docs"], exp_media, exp_docs, panel)
             return {"used": "ui", "files": files, "failed": [], "problem": "",
                     "label": f"media panel ({res['media']} media + {res['docs']} docs)"}
 
@@ -1969,22 +2173,95 @@ def _process_chat(page, chat: dict, ctx: dict) -> dict:
             attempts.append(a)
             if not a["problem"]:
                 break
+            log.warning("[B%d] %s: %s", ctx["slot"], row["phone"], a["problem"])
 
-            log.warning("%s: %s", row["phone"], a["problem"])
+        # Close panels and chat right away so this browser is immediately free
+        # for the next chat (and deferred markUnread works cleanly later).
+        _close_side_panels(page)
+        try:
+            page.evaluate("(id) => window.__fkwa.close(id)", eff_id)
+        except Exception:
+            pass
+
         if _is_stopped(ctx["task_id"]) or not attempts:
+            shutil.rmtree(tmp, ignore_errors=True)
             row.update(status="stopped", reason="Stopped by user before finishing this chat")
-            return row
+            return {"kind": "stopped", "row": row}
 
-        # first attempt without problems; otherwise the one that got most files
         chosen = next((a for a in attempts if not a["problem"]),
                       max(attempts, key=lambda a: len(a["files"])))
-        files, failed = chosen["files"], chosen["failed"]
         notes: list[str] = [chosen["problem"]] if chosen["problem"] else []
         others = [a["problem"] for a in attempts if a is not chosen and a["problem"]]
         row["method"] = chosen["label"] + (f" | other attempt: {'; '.join(others)}" if others else "")
         row["_used"], row["_fallback"] = chosen["used"], chosen is not attempts[0]
 
-        # 4. find the order id: your own OD... chat messages first, then customer text + OCR
+        return {
+            "kind": "downloaded",
+            "tmp": tmp,
+            "chat": chat,
+            "eff_id": eff_id,
+            "slot": ctx["slot"],
+            "row": row,
+            "scan": scan,
+            "files": chosen["files"],
+            "failed": chosen["failed"],
+            "notes": notes,
+        }
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        _close_side_panels(page)
+        raise
+
+
+def _post_process_chat(payload: dict, shared: dict) -> dict:
+    """Stage 2 (runs on background post-processor threads):
+    Run full OCR on all customer files, match Order ID & Shipped date,
+    safely clear & move files (excluding detected order screenshots) into
+    the order folder, and queue WhatsApp action."""
+    index: OrderIndex = shared["index"]
+    dry_run: bool = shared["dry_run"]
+    row: dict = payload["row"]
+    scan: dict = payload["scan"]
+    files: list[dict] = payload["files"]
+    failed: list[str] = payload["failed"]
+    notes: list[str] = list(payload["notes"])
+    tmp: Path = payload["tmp"]
+    eff_id: str = payload["eff_id"]
+    slot: int = payload["slot"]
+
+    def queue_wa_action(action: str):
+        # Route back to the browser that opened the chat (or fallback queue if dead)
+        with shared["alive_lock"]:
+            target_q = (shared["action_queues"][slot]
+                        if slot in shared["alive_slots"]
+                        else shared["fallback_action_q"])
+        target_q.put((eff_id, action, row["phone"]))
+
+    def finish(status: str, reason: str = "", ok: bool = False) -> dict:
+        row["status"], row["reason"] = status, reason
+        if dry_run:
+            row["action"] = "none (dry run)"
+        elif ok and not UNARCHIVE_ON_SUCCESS:
+            # Chat was already closed in Stage 1 right after download.
+            row["action"] = "kept archived (unarchive off)"
+        elif ok:
+            queue_wa_action("unarchive")
+            row["action"] = "unarchived"
+        else:
+            queue_wa_action("unread")
+            row["action"] = "marked unread"
+        return row
+
+    try:
+        own_finder = OrderIdFinder(index)
+        finder = OrderIdFinder(index)
+        for t in scan["texts"]:
+            if t["fromMe"]:
+                own_finder.add_text(t["text"], source="your message", od_only=True)
+            else:
+                finder.add_text(t["text"])
+
+        # 4. find the order id: your own OD... chat messages first, then customer text + full OCR
         own_ids = own_finder.ids()
         own_known = [d for d in own_ids if own_finder.found[d]["known"]]
         order_shots = set()
@@ -1997,7 +2274,6 @@ def _process_chat(page, chat: dict, ctx: dict) -> dict:
             row["id_source"] = "; ".join(f"OD{d}: {own_finder.sources(d)}" for d in ids)[:500]
         else:
             ocr_files = [f for f in files if not f["own"] and _is_ocr_file(f)]
-            ctx["progress"](f"reading {len(ocr_files)} image(s) for the order id")
             pool = _get_ocr_pool()
             futures = [(f, pool.submit(_ocr_file, str(f["path"]), f["mime"])) for f in ocr_files]
             for f, fut in futures:
@@ -2036,6 +2312,7 @@ def _process_chat(page, chat: dict, ctx: dict) -> dict:
             elif any_shipped:
                 reason += f" | Shipped {any_shipped}"
             return finish("failed", reason)
+
         oid = ids[0]
         row["order_id"] = "OD" + oid
         if not known:
@@ -2053,20 +2330,36 @@ def _process_chat(page, chat: dict, ctx: dict) -> dict:
             return finish("failed", f"Order folder '{entry['folder_key']}' does not exist")
         row["folder"] = folder.name
 
+        files_to_save = [f for f in files if f["path"] not in order_shots]
+        skipped_shots = len(files) - len(files_to_save)
+
         if dry_run:
-            return finish("matched", f"{len(files)} file(s) would be saved"
+            extra = f" ({skipped_shots} order screenshot skipped)" if skipped_shots else ""
+            return finish("matched", f"{len(files_to_save)} file(s) would be saved{extra}"
                           + (f"; {'; '.join(notes)}" if notes else ""))
 
-        # 5. clear existing files in the order folder, then save all downloaded files
-        saver = FolderSaver(folder, clear=bool(files))
-        if saver.cleared:
-            log.info("%s: cleared %d existing item(s) in %s", row["phone"], saver.cleared, folder.name)
-        saved = already = 0
-        for f in files:
-            if saver.save(f["path"], f["name"], f["sha"]) == "saved":
-                saved += 1
-            else:
-                already += 1
+        # 5. Per-folder lock: prevent two parallel chats targeting the same order
+        #    folder from overwriting each other; clear existing files then save all
+        #    downloaded files EXCEPT the detected order ID screenshot(s).
+        folder_key = str(folder.resolve()).lower()
+        with shared["folder_locks_guard"]:
+            f_lock = shared["folder_locks"].setdefault(folder_key, threading.Lock())
+        with f_lock:
+            prev_phone = shared["saved_folders"].get(folder_key)
+            if prev_phone is not None:
+                return finish("failed", f"Order folder already populated by {prev_phone} in this run")
+            saver = FolderSaver(folder, clear=bool(files_to_save))
+            if saver.cleared:
+                log.info("%s: cleared %d existing item(s) in %s",
+                         row["phone"], saver.cleared, folder.name)
+            saved = already = 0
+            for f in files_to_save:
+                if saver.save(f["path"], f["name"], f["sha"]) == "saved":
+                    saved += 1
+                else:
+                    already += 1
+            if saved:
+                shared["saved_folders"][folder_key] = row["phone"]
         row.update(saved=saved, already=already, failed=len(failed))
 
         customer_files = [f for f in files if not f["own"]]
@@ -2076,143 +2369,448 @@ def _process_chat(page, chat: dict, ctx: dict) -> dict:
             notes.append("Only the order screenshot was sent — no photos")
         if notes:
             return finish("partial", "; ".join(notes))
-        return finish("done", f"{saved} saved" + (f", {already} already in folder" if already else ""),
-                      ok=True)
+        done_parts = [f"{saved} saved"]
+        if skipped_shots:
+            done_parts.append(f"{skipped_shots} order screenshot skipped")
+        if already:
+            done_parts.append(f"{already} already in folder")
+        return finish("done", ", ".join(done_parts), ok=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _open_whatsapp(browser: WhatsAppBrowser, q, task_id):
-    _emit(q, stage="browser", pct=1, done=False, detail="Opening browser…")
+def _open_whatsapp_on_slot(browser: WhatsAppBrowser, q, task_id: str,
+                           slot: int, n_browsers: int):
+    label = f"B{slot}" if n_browsers > 1 else ""
+    prefix = f"[{label}] " if label else ""
+    _emit(q, stage="browser", pct=1, done=False, detail=f"{prefix}Opening browser…")
     try:
-        page = browser.page()
+        page = browser.page(window_rect=_window_rect(slot, n_browsers))
     except Exception as exc:
-        _emit(q, stage="error", pct=0, done=True, error=f"Failed to launch browser: {exc}")
-        return None, None
-    page.bring_to_front()
-    _emit(q, stage="whatsapp", pct=2, done=False, detail="Opening WhatsApp Web…")
-    page, st = _ensure_whatsapp(browser, page, q, task_id)
+        log.error("%sFailed to launch browser: %s", prefix, exc)
+        return None, None, f"{prefix}Failed to launch browser: {exc}"
+    if n_browsers == 1:
+        page.bring_to_front()
+    _emit(q, stage="whatsapp", pct=2, done=False, detail=f"{prefix}Opening WhatsApp Web…")
+    page, st = _ensure_whatsapp(browser, page, q, task_id, label=label)
     if st is None:
-        if _is_stopped(task_id):
-            _emit(q, stage="stopped", pct=0, done=True, detail="Stopped by user.")
-        else:
-            _emit(q, stage="error", pct=0, done=True,
-                  error="WhatsApp Web did not become ready (browser window closed, "
-                        "not logged in, or still syncing).")
-        return None, None
-    return page, st
+        return None, None, f"{prefix}WhatsApp Web did not become ready"
+    return page, st, ""
 
 
-def _run_check(browser: WhatsAppBrowser, opts: dict, task_id: str):
+def _run_check(opts: dict, task_id: str):
     q = _get_q(task_id)
-    page, st = _open_whatsapp(browser, q, task_id)
-    if page is None:
-        return
-    _emit(q, stage="whatsapp", pct=60, done=False, detail="Logged in — waiting for chats to load…")
-    archived = _wait_chat_list_stable(page, task_id)
+    n_browsers: int = opts["browsers"]
     index = OrderIndex(opts["base"])
+
+    slot_results: dict[int, dict] = {}
+    handles = []
+
+    for slot in range(1, n_browsers + 1):
+        def _do_check(browser, _slot=slot):
+            page, st, err = _open_whatsapp_on_slot(browser, q, task_id, _slot, n_browsers)
+            if st is None:
+                return {"ok": False, "error": err}
+            prefix = f"[B{_slot}] " if n_browsers > 1 else ""
+            _emit(q, stage="whatsapp", pct=60, done=False,
+                  detail=f"{prefix}Logged in — waiting for chats to load…")
+            archived = _wait_chat_list_stable(page, task_id)
+            return {"ok": True, "me": st.get("me", ""), "archived": archived}
+
+        handles.append((slot, *_get_browser_slot(slot).submit(_do_check)))
+
+    for slot, evt, box in handles:
+        evt.wait()
+        if "error" in box:
+            slot_results[slot] = {"ok": False, "error": str(box["error"])}
+        else:
+            slot_results[slot] = box.get("value") or {"ok": False, "error": "Unknown error"}
+
+    if _is_stopped(task_id):
+        _emit(q, stage="stopped", pct=0, done=True, detail="Stopped by user.")
+        return
+
+    ok_slots = [s for s in sorted(slot_results) if slot_results[s].get("ok")]
+    if not ok_slots:
+        errs = "; ".join(slot_results[s].get("error", "") for s in sorted(slot_results))
+        _emit(q, stage="error", pct=0, done=True,
+              error=f"WhatsApp Web did not become ready ({errs}).")
+        return
+
+    primary = slot_results[ok_slots[0]]
     _emit(q, stage="done", pct=100, done=True,
           detail="WhatsApp is ready.",
-          result={"kind": "check", "me": st.get("me", ""), "archived": archived,
-                  "orders": len(index.by_digits), "folders": len(index.folders)})
+          result={"kind": "check",
+                  "me": primary.get("me", ""),
+                  "archived": primary.get("archived", 0),
+                  "orders": len(index.by_digits),
+                  "folders": len(index.folders),
+                  "browsers_ready": len(ok_slots),
+                  "browsers_total": n_browsers})
 
 
-def _run_automation(browser: WhatsAppBrowser, opts: dict, task_id: str):
+def _run_automation(opts: dict, task_id: str):
     q = _get_q(task_id)
     t0 = time.perf_counter()
     base: Path = opts["base"]
+    n_browsers: int = opts["browsers"]
     index = OrderIndex(base)
     if not index.by_digits:
         _emit(q, stage="error", pct=0, done=True,
               error=f"No Flipkart order ids in {base / REPORT_FILENAME}.")
         return
 
-    page, _ = _open_whatsapp(browser, q, task_id)
-    if page is None:
-        return
-    _emit(q, stage="whatsapp", pct=3, done=False, detail="Waiting for chats to finish loading…")
-    _wait_chat_list_stable(page, task_id)
-    chats = page.evaluate("() => window.__fkwa.listArchived()")
-    already_done = 0
-    if not opts["reprocess"]:
-        processed = _processed_chats(base)
-        before = len(chats)
-        chats = [c for c in chats if not (_chat_keys(c) & processed)]
-        already_done = before - len(chats)
-    if opts["limit"] > 0:
-        chats = chats[:opts["limit"]]
-    total = len(chats)
-    _emit(q, stage="chats", pct=5, done=False, total=total,
-          detail=f"{total} archived chat(s) to process (bottom of the list first)"
-                 + (f", {already_done} skipped — already in the report" if already_done else "")
-                 + "…")
     _get_ocr_pool()
 
+    chat_q: queue.Queue = queue.Queue()
+    post_q: queue.Queue = queue.Queue(maxsize=max(4, n_browsers * 2))
+    action_queues: dict[int, queue.Queue] = {s: queue.Queue() for s in range(1, n_browsers + 1)}
+    fallback_action_q: queue.Queue = queue.Queue()
+
+    list_ready_evt = threading.Event()
+    consumers_done_evt = threading.Event()
+    list_lock = threading.Lock()
+    alive_lock = threading.Lock()
+    report_lock = threading.Lock()
+    debug_lock = threading.Lock()
+
+    alive_slots: set[int] = set()
+    run_state = {"debug_left": UI_DEBUG_MAX_PER_RUN, "lock": debug_lock}
     counts = {"done": 0, "partial": 0, "failed": 0, "matched": 0, "skipped": 0, "error": 0}
-    media_saved = 0
     used = {"ui": 0, "wpp": 0, "fallback": 0}
-    run_state = {"debug_left": UI_DEBUG_MAX_PER_RUN}
     rows: list[dict] = []
-    report_path = None
-    fatal = ""
-    for i, chat in enumerate(chats):
-        if _is_stopped(task_id):
-            break
-        phone = _fmt_phone(chat)
-        pct = 5 + int(i / max(total, 1) * 94)
+    meta = {
+        "list_populated": False,
+        "total": 0,
+        "already_done": 0,
+        "media_saved": 0,
+        "report_path": None,
+        "fatal": "",
+        "ready_count": 0,
+        "failed_init_errors": [],
+    }
 
-        def progress(msg, _i=i, _phone=phone, _pct=pct):
-            _emit(q, stage="chat", pct=_pct, done=False,
-                  detail=f"Chat {_i + 1}/{total} {_phone}: {msg}")
+    shared = {
+        "index": index,
+        "dry_run": opts["dry_run"],
+        "action_queues": action_queues,
+        "fallback_action_q": fallback_action_q,
+        "alive_lock": alive_lock,
+        "alive_slots": alive_slots,
+        "folder_locks_guard": threading.Lock(),
+        "folder_locks": {},
+        "saved_folders": {},
+    }
 
-        ctx = {"index": index, "dry_run": opts["dry_run"], "method": opts["method"],
-               "fallback": opts["fallback"], "task_id": task_id, "progress": progress,
-               "run_state": run_state}
-        ready_page = _ensure_helper(browser, page, q, task_id)
-        if ready_page is None:
-            if not _is_stopped(task_id):
-                fatal = ("WhatsApp Web stopped working (browser closed or logged out) — "
-                         f"processed {len(rows)} of {total} chats. Run again to continue.")
-            break
-        page = ready_page
+    def record_row(row: dict):
+        if row["status"] == "stopped":
+            return
+        with report_lock:
+            counts[row["status"]] = counts.get(row["status"], 0) + 1
+            meta["media_saved"] += int(row.get("saved") or 0)
+            if row.get("_used"):
+                used[row["_used"]] += 1
+                used["fallback"] += bool(row.get("_fallback"))
+            rows.append(row)
+            done_n = len(rows)
+            total_n = max(meta["total"], 1)
+            try:
+                meta["report_path"] = _append_report(base, [row])
+            except Exception as exc:
+                log.warning("Report write failed: %s", exc)
+        log.info("%s -> %s %s %s", row["phone"], row["status"], row.get("folder", ""), row["reason"])
+        pct = 5 + int(done_n / total_n * 94)
+        _emit(q, stage="chat", pct=pct, done=False,
+              detail=f"Completed {done_n}/{meta['total']} ({row['phone']}: {row['status']}) | OCR queue: {post_q.qsize()}",
+              chat=row)
+
+    # Background post-processing threads (full OCR on all customer files + save + CSV)
+    n_post = max(2, min(4, n_browsers))
+
+    def post_worker():
+        while True:
+            payload = post_q.get()
+            if payload is None:
+                post_q.task_done()
+                break
+            try:
+                row = _post_process_chat(payload, shared)
+                record_row(row)
+            except Exception as exc:
+                log.exception("Post-processing failed for %s", payload.get("row", {}).get("phone"))
+                r = payload.get("row") or {}
+                r.update(status="error",
+                         reason=str(exc).splitlines()[0][:300] if str(exc) else repr(exc),
+                         action="marked unread" if not opts["dry_run"] else "none (dry run)")
+                if not opts["dry_run"] and payload.get("eff_id"):
+                    fallback_action_q.put((payload["eff_id"], "unread", r.get("phone", "")))
+                record_row(r)
+            finally:
+                post_q.task_done()
+
+    post_threads = [
+        threading.Thread(target=post_worker, daemon=True, name=f"fkwa-post-{k + 1}")
+        for k in range(n_post)
+    ]
+    for pt in post_threads:
+        pt.start()
+
+    init_done_lock = threading.Lock()
+    init_done_slots: set[int] = set()
+    producers_done_lock = threading.Lock()
+    finished_producers: set[int] = set()
+
+    def mark_init_done(slot_id: int):
+        with init_done_lock:
+            init_done_slots.add(slot_id)
+            if len(init_done_slots) >= n_browsers and not meta["list_populated"]:
+                list_ready_evt.set()
+
+    def mark_producer_finished(slot_id: int):
+        with producers_done_lock:
+            if slot_id in finished_producers:
+                return
+            finished_producers.add(slot_id)
+            if len(finished_producers) >= n_browsers:
+                for _ in range(n_post):
+                    post_q.put(None)
+
+    def run_slot(browser: WhatsAppBrowser, slot: int):
+        label = f"B{slot}" if n_browsers > 1 else ""
+        prefix = f"[{label}] " if label else ""
+        page = None
         try:
-            row = _process_chat(page, chat, ctx)
-        except Exception as exc:
-            log.exception("Chat %s failed", chat.get("id"))
-            row = {"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "phone": phone,
-                   "name": chat.get("pushname") or chat.get("title") or "",
-                   "status": "error", "action": "none", "chat_id": chat["id"],
-                   "reason": str(exc).splitlines()[0][:300] if str(exc) else repr(exc)}
-            if not opts["dry_run"]:
+            page, st, err = _open_whatsapp_on_slot(browser, q, task_id, slot, n_browsers)
+            if st is None:
+                with init_done_lock:
+                    meta["failed_init_errors"].append(err)
+                mark_init_done(slot)
+                mark_producer_finished(slot)
+                return
+
+            win_rect = _window_rect(slot, n_browsers)
+            tab_crashed = [False]
+            chats_since_recycle = 0
+            files_since_recycle = 0
+
+            def watch_crash(p):
+                tab_crashed[0] = False
+
+                def _on_crash():
+                    tab_crashed[0] = True
+                    log.warning("[B%d] Tab crashed (Out of Memory) — scheduling recovery", slot)
+
                 try:
-                    _close_side_panels(page)
-                    page.evaluate("(id) => window.__fkwa.markUnread(id)", chat["id"])
-                    row["action"] = "marked unread"
+                    p.on("crash", _on_crash)
                 except Exception:
                     pass
-        if row["status"] == "stopped":
-            break
-        counts[row["status"]] = counts.get(row["status"], 0) + 1
-        media_saved += int(row.get("saved") or 0)
-        if row.get("_used"):
-            used[row["_used"]] += 1
-            used["fallback"] += bool(row.get("_fallback"))
-        rows.append(row)
-        try:
-            report_path = _append_report(base, [row])
-        except Exception as exc:
-            log.warning("Report write failed: %s", exc)
-        log.info("%s -> %s %s %s", phone, row["status"], row.get("folder", ""), row["reason"])
-        _emit(q, stage="chat", pct=5 + int((i + 1) / max(total, 1) * 94), done=False,
-              detail=f"Chat {i + 1}/{total} {phone}: {row['status']}", chat=row)
+
+            watch_crash(page)
+
+            with alive_lock:
+                alive_slots.add(slot)
+            with init_done_lock:
+                meta["ready_count"] += 1
+            mark_init_done(slot)
+
+            # First ready slot stabilizes and snapshots the archived chat list once
+            need_list = False
+            with list_lock:
+                if not meta["list_populated"]:
+                    meta["list_populated"] = True
+                    need_list = True
+
+            if need_list:
+                _emit(q, stage="whatsapp", pct=3, done=False,
+                      detail=f"{prefix}Waiting for chats to finish loading…")
+                _wait_chat_list_stable(page, task_id)
+                chats = page.evaluate("() => window.__fkwa.listArchived()")
+                already_done = 0
+                if not opts["reprocess"]:
+                    processed = _processed_chats(base)
+                    before = len(chats)
+                    chats = [c for c in chats if not (_chat_keys(c) & processed)]
+                    already_done = before - len(chats)
+                if opts["limit"] > 0:
+                    chats = chats[:opts["limit"]]
+                meta["total"] = len(chats)
+                meta["already_done"] = already_done
+                for idx, c in enumerate(chats):
+                    chat_q.put((idx, c, 0))
+                _emit(q, stage="chats", pct=5, done=False, total=len(chats),
+                      detail=f"{len(chats)} archived chat(s) to process across {n_browsers} browser(s) "
+                             f"(bottom of the list first)"
+                             + (f", {already_done} skipped — already in the report" if already_done else "")
+                             + "…")
+                list_ready_evt.set()
+            else:
+                _wait_chat_list_stable(page, task_id, max_wait=15.0)
+                list_ready_evt.wait()
+
+            # Main producer loop: pull chats, download, push to post_q, recycle RAM
+            while not _is_stopped(task_id):
+                # Proactively flush leaked renderer memory every N chats or M files
+                if (tab_crashed[0]
+                        or chats_since_recycle >= RECYCLE_AFTER_CHATS
+                        or files_since_recycle >= RECYCLE_AFTER_FILES):
+                    if not tab_crashed[0]:
+                        _drain_actions(page, action_queues[slot], fallback_action_q, slot)
+                    reason_tag = "recovering from tab crash" if tab_crashed[0] else "clearing browser memory"
+                    _emit(q, stage="whatsapp", pct=5, done=False,
+                          detail=f"{prefix}{reason_tag}…")
+                    log.info("[B%d] Recycling tab (%s; %d chats / %d files)",
+                             slot, reason_tag, chats_since_recycle, files_since_recycle)
+                    ready_page = _ensure_helper(
+                        browser, page, q, task_id, label=label,
+                        force_reset=True, window_rect=win_rect)
+                    if ready_page is None:
+                        break
+                    page = ready_page
+                    watch_crash(page)
+                    chats_since_recycle = 0
+                    files_since_recycle = 0
+
+                _drain_actions(page, action_queues[slot], fallback_action_q, slot)
+                try:
+                    chat_idx, chat, retries = chat_q.get_nowait()
+                except queue.Empty:
+                    break
+
+                phone = _fmt_phone(chat)
+                pct = 5 + int(chat_idx / max(meta["total"], 1) * 94)
+
+                def progress(msg, _idx=chat_idx, _phone=phone, _pct=pct):
+                    _emit(q, stage="chat", pct=_pct, done=False,
+                          detail=f"{prefix}Chat {_idx + 1}/{meta['total']} {_phone}: {msg}")
+
+                ready_page = _ensure_helper(
+                    browser, page, q, task_id, label=label,
+                    force_reset=tab_crashed[0], window_rect=win_rect)
+                if ready_page is None:
+                    # Put chat back so another alive browser can still handle it
+                    if not _is_stopped(task_id):
+                        chat_q.put((chat_idx, chat, retries))
+                    break
+                if ready_page is not page:
+                    page = ready_page
+                    watch_crash(page)
+                    chats_since_recycle = 0
+                    files_since_recycle = 0
+
+                ctx = {"index": index, "dry_run": opts["dry_run"], "method": opts["method"],
+                       "fallback": opts["fallback"], "task_id": task_id, "progress": progress,
+                       "run_state": run_state, "slot": slot}
+                try:
+                    out = _download_chat(page, chat, ctx)
+                except Exception as exc:
+                    if (tab_crashed[0] or _is_crashed_error(exc)) and retries < MAX_CRASH_RETRIES and not _is_stopped(task_id):
+                        log.warning("[B%d] Renderer crashed on %s (retry %d/%d) — recycling tab",
+                                    slot, phone, retries + 1, MAX_CRASH_RETRIES)
+                        tab_crashed[0] = True
+                        chat_q.put((chat_idx, chat, retries + 1))
+                        continue
+
+                    log.exception("[B%d] Chat %s failed", slot, chat.get("id"))
+                    err_row = {
+                        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "phone": phone,
+                        "name": chat.get("pushname") or chat.get("title") or "",
+                        "status": "error", "action": "none", "chat_id": chat["id"],
+                        "reason": str(exc).splitlines()[0][:300] if str(exc) else repr(exc),
+                    }
+                    if not opts["dry_run"] and not tab_crashed[0]:
+                        try:
+                            _close_side_panels(page)
+                            page.evaluate("(id) => window.__fkwa.markUnread(id)", chat["id"])
+                            err_row["action"] = "marked unread"
+                        except Exception:
+                            pass
+                    record_row(err_row)
+                    continue
+
+                chats_since_recycle += 1
+                files_since_recycle += len(out.get("files") or [])
+                _gc_page(browser, page)
+
+                if out["kind"] == "immediate":
+                    record_row(out["row"])
+                elif out["kind"] == "stopped":
+                    break
+                else:
+                    # Hand off to background OCR/Save threads (bounded backpressure)
+                    while True:
+                        try:
+                            post_q.put(out, timeout=0.5)
+                            break
+                        except queue.Full:
+                            _drain_actions(page, action_queues[slot], fallback_action_q, slot)
+
+            # Signal this browser finished producing chats, then stay alive to
+            # drain deferred markUnread/unarchive actions until OCR threads finish.
+            mark_producer_finished(slot)
+            while not consumers_done_evt.is_set():
+                if page is None or page.is_closed() or tab_crashed[0]:
+                    break
+                _drain_actions(page, action_queues[slot], fallback_action_q, slot)
+                _ui_wait(page, 150)
+            if page is not None and not page.is_closed() and not tab_crashed[0]:
+                _drain_actions(page, action_queues[slot], fallback_action_q, slot)
+        finally:
+            mark_init_done(slot)
+            mark_producer_finished(slot)
+            with alive_lock:
+                alive_slots.discard(slot)
+            # Forward any undrained actions to surviving browsers
+            while True:
+                try:
+                    fallback_action_q.put_nowait(action_queues[slot].get_nowait())
+                except queue.Empty:
+                    break
+
+    # Dispatch all browser slots concurrently
+    slot_handles = []
+    for slot in range(1, n_browsers + 1):
+        def _runner(browser, _slot=slot):
+            try:
+                run_slot(browser, _slot)
+            except Exception:
+                log.exception("[B%d] Browser worker crashed", _slot)
+                mark_init_done(_slot)
+                mark_producer_finished(_slot)
+
+        slot_handles.append((slot, *_get_browser_slot(slot).submit(_runner)))
+
+    # Wait for all OCR/Save background threads to finish once all producers end
+    for pt in post_threads:
+        pt.join()
+    consumers_done_evt.set()
+
+    # Wait for all browser slots to finish draining final WhatsApp actions
+    for _, evt, _ in slot_handles:
+        evt.wait()
+
+    if meta["ready_count"] == 0 and not _is_stopped(task_id):
+        _emit(q, stage="error", pct=0, done=True,
+              error="WhatsApp Web did not become ready (browser window closed, "
+                    "not logged in, or still syncing).")
+        return
+
+    if not chat_q.empty() and not _is_stopped(task_id):
+        meta["fatal"] = (
+            "WhatsApp Web stopped working (browser closed or logged out) — "
+            f"processed {len(rows)} of {meta['total']} chats. Run again to continue."
+        )
 
     elapsed = round(time.perf_counter() - t0, 1)
-    result = {"kind": "run", "total": total, "processed": len(rows), "media_saved": media_saved,
-              "elapsed": elapsed, "dry_run": opts["dry_run"], "already_done": already_done,
-              "method": opts["method"], "fallback_enabled": opts["fallback"],
-              "unarchive_enabled": UNARCHIVE_ON_SUCCESS,
-              "used_ui": used["ui"], "used_wpp": used["wpp"], "used_fallback": used["fallback"],
-              "report": str(report_path or base / CHAT_REPORT_FILENAME), **counts}
+    result = {
+        "kind": "run", "total": meta["total"], "processed": len(rows),
+        "media_saved": meta["media_saved"], "elapsed": elapsed,
+        "dry_run": opts["dry_run"], "already_done": meta["already_done"],
+        "method": opts["method"], "fallback_enabled": opts["fallback"],
+        "unarchive_enabled": UNARCHIVE_ON_SUCCESS, "browsers": n_browsers,
+        "used_ui": used["ui"], "used_wpp": used["wpp"], "used_fallback": used["fallback"],
+        "report": str(meta["report_path"] or base / CHAT_REPORT_FILENAME), **counts,
+    }
     try:
         log_activity("flipkart_whatsapp", "run", json.dumps(
             {k: v for k, v in result.items() if k != "report"} | {"base": str(base)}))
@@ -2220,19 +2818,18 @@ def _run_automation(browser: WhatsAppBrowser, opts: dict, task_id: str):
         pass
     if _is_stopped(task_id):
         _emit(q, stage="stopped", pct=100, done=True, detail="Stopped by user.", result=result)
-    elif fatal:
-        _emit(q, stage="error", pct=100, done=True, error=fatal, result=result)
+    elif meta["fatal"]:
+        _emit(q, stage="error", pct=100, done=True, error=meta["fatal"], result=result)
     else:
         _emit(q, stage="done", pct=100, done=True, detail=f"Completed in {elapsed}s", result=result)
 
 
 def _worker_loop():
     global _active_task
-    browser = WhatsAppBrowser()
     while True:
         kind, opts, task_id = _jobs.get()
         try:
-            (_run_check if kind == "check" else _run_automation)(browser, opts, task_id)
+            (_run_check if kind == "check" else _run_automation)(opts, task_id)
         except Exception as exc:
             log.exception("Flipkart WhatsApp task failed")
             q = _get_q(task_id)
@@ -2270,10 +2867,17 @@ def _start(kind: str):
         limit = max(0, int(data.get("limit") or 0))
     except (TypeError, ValueError):
         limit = 0
+    try:
+        browsers = int(data.get("browsers") or DEFAULT_BROWSER_WORKERS)
+    except (TypeError, ValueError):
+        browsers = DEFAULT_BROWSER_WORKERS
+    browsers = max(1, min(MAX_BROWSER_WORKERS, browsers))
+
     opts = {"base": base, "dry_run": bool(data.get("dry_run")),
             "method": "wpp" if data.get("method") == "wpp" else "ui",
             "fallback": data.get("fallback", True) is not False,
-            "reprocess": bool(data.get("reprocess")), "limit": limit}
+            "reprocess": bool(data.get("reprocess")), "limit": limit,
+            "browsers": browsers}
 
     task_id = f"fkwa_{int(time.time() * 1000)}"
     with _pq_lock:
@@ -2283,24 +2887,29 @@ def _start(kind: str):
     _new_q(task_id)
     _ensure_worker()
     _jobs.put((kind, opts, task_id))
-    return jsonify({"task_id": task_id, "base_folder": str(base)})
+    return jsonify({"task_id": task_id, "base_folder": str(base), "browsers": browsers})
 
 
 @flipkart_whatsapp_bp.route("/flipkart-whatsapp/config", methods=["GET"])
 def fkwa_config():
-    return jsonify({"unarchive_enabled": UNARCHIVE_ON_SUCCESS})
+    return jsonify({
+        "unarchive_enabled": UNARCHIVE_ON_SUCCESS,
+        "default_browsers": DEFAULT_BROWSER_WORKERS,
+        "max_browsers": MAX_BROWSER_WORKERS,
+    })
 
 
 @flipkart_whatsapp_bp.route("/flipkart-whatsapp/check", methods=["POST"])
 def fkwa_check():
-    """Body JSON: {"base_folder": "<ship image folder>"}"""
+    """Body JSON: {"base_folder": "<ship image folder>", "browsers": 1..3}"""
     return _start("check")
 
 
 @flipkart_whatsapp_bp.route("/flipkart-whatsapp/run", methods=["POST"])
 def fkwa_run():
     """Body JSON: {"base_folder", "dry_run": bool, "method": "ui" | "wpp" (tried first),
-    "fallback": bool (try the other method if the first fails), "reprocess": bool, "limit": int}"""
+    "fallback": bool (try the other method if the first fails), "reprocess": bool,
+    "limit": int, "browsers": 1..3}"""
     return _start("run")
 
 
