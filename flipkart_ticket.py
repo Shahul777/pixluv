@@ -24,7 +24,7 @@ TICKET_NODE = "I_WANT_TO_VERIFY_MY_CUSTOMIZED_ORDER_S_DETAILS"
 TICKET_PAGE_URL = ("https://seller.flipkart.com/index.html"
                    f"#dashboard/assistance/node/{TICKET_NODE}")
 
-EMPTY_ORDER_FILENAME = "emptyOrder.txt"
+EMPTY_ORDER_FILENAME = "flipkart_EmptyOrder.txt"
 RAISED_FILENAME = "ticketRaised.txt"
 
 TICKET_DESCRIPTION = ("Not Received Images From the Customer to customize this "
@@ -76,10 +76,10 @@ def _emit(q: queue.Queue, **kw):
     q.put(kw)
 
 
-# ── emptyOrder.txt / ticketRaised.txt ───────────────────────────────
+# ── flipkart_EmptyOrder.txt / ticketRaised.txt ───────────────────────────────
 
 def read_empty_order_ids(ship: Path) -> list[str]:
-    """Unique Flipkart order IDs (OD…) from emptyOrder.txt, in file order."""
+    """Unique Flipkart order IDs (OD…) from flipkart_EmptyOrder.txt, in file order."""
     path = ship / EMPTY_ORDER_FILENAME
     ids: list[str] = []
     seen: set[str] = set()

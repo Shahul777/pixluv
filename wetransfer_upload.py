@@ -683,6 +683,47 @@ def _run(browser: PersistentBrowser, label_dir: Path, task_id: str):
     except OSError as exc:
         log.warning("Could not write %s: %s", REPORT_FILENAME, exc)
 
+    # Auto-generate Final_FLIPKART_PROCESSED_REPORT.txt for ship-1-1-output
+    out_folder = label_dir.parent if label_dir.name.lower() == "label" else label_dir
+    if out_folder.name.lower() == "ship-1-1-output":
+        try:
+            from flipkart_final_report import generate_final_flipkart_report
+            generate_final_flipkart_report(out_folder.parent)
+        except Exception as exc:
+            log.warning("Could not generate Final_FLIPKART_PROCESSED_REPORT.txt: %s", exc)
+
+
+
+    # Auto-generate Final_FLIPKART_PROCESSED_REPORT.txt for ship-1-1-output
+    out_folder = label_dir.parent if label_dir.name.lower() == "label" else label_dir
+    if out_folder.name.lower() == "ship-1-1-output":
+        try:
+            from flipkart_final_report import generate_final_flipkart_report
+            generate_final_flipkart_report(out_folder.parent)
+        except Exception as exc:
+            log.warning("Could not generate Final_FLIPKART_PROCESSED_REPORT.txt: %s", exc)
+    else:
+        try:
+            from amazon_empty_report import is_amazon_output_folder, generate_amazon_empty_report
+            if is_amazon_output_folder(out_folder):
+                generate_amazon_empty_report(
+                    out_folder.parent,
+                    triggered_by=f"WeTransfer ({out_folder.name})",
+                )
+        except Exception as exc:
+            log.warning("Could not update amazon_EmptyOrder.txt: %s", exc)
+
+
+    # Auto-update today's Wholesome Report in C:\PIXLUVREPORTS (replaces today's entry)
+    try:
+        from wholesome_report import export_wholesome_daily_report
+        export_wholesome_daily_report(
+            out_folder.parent,
+            triggered_by=f"WeTransfer ({out_folder.name})",
+        )
+    except Exception as exc:
+        log.warning("Could not update Wholesome Report: %s", exc)
+
     elapsed = round(time.perf_counter() - t0, 1)
     sent = sum(1 for r in rows if r["status"] != "failed")
     log_activity("wetransfer", "upload", json.dumps({
@@ -699,8 +740,6 @@ def _run(browser: PersistentBrowser, label_dir: Path, task_id: str):
         _emit(q, stage="done", pct=100, done=True, result=result,
               detail=f"{sent}/{total} transfer(s) started in {elapsed}s — "
                      "keep the WeTransfer windows open until uploads finish.")
-
-
 def _worker_loop():
     global _active_task
     browser = PersistentBrowser(BROWSER_DATA_DIR, extra_args=_BROWSER_ARGS)

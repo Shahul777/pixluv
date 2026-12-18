@@ -1,6 +1,8 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <!-- Chart.js 4.6.3 for Interactive Reporting Visuals -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js"></script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>PixLuv Post-Print Workflow</title>
@@ -954,7 +956,7 @@
 
 /* 4. Futuristic 3D Tab Panel Container */
 .container {
-    perspective: 1200px;
+   
 }
 .tab-panel {
     display: none;
@@ -1086,7 +1088,133 @@ i.ri-add-circle-line      { color: #a78bfa !important; filter: drop-shadow(0 0 5
 i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6px rgba(52, 211, 153, 0.55)); }
   
   
-  </style>
+ /* --- Reports Tab Icon & Dashboard UI --- */
+.tab-btn i.ri-bar-chart-grouped-line { color: #2dd4bf !important; filter: drop-shadow(0 0 6px rgba(45, 212, 191, 0.5)); }
+
+.rpt-kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+    gap: 14px;
+    margin: 18px 0 20px;
+}
+.rpt-kpi-card {
+    background: rgba(15, 19, 32, 0.8);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+    position: relative;
+    overflow: hidden;
+}
+.rpt-kpi-label {
+    font-size: 0.7rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.6px; color: var(--text-secondary); margin-bottom: 6px;
+}
+.rpt-kpi-val {
+    font-family: var(--font-mono); font-size: 1.5rem; font-weight: 800; color: var(--text-primary);
+}
+.rpt-kpi-sub { font-size: 0.72rem; color: var(--text-muted); margin-top: 4px; }
+
+.rpt-cat-bar {
+    display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px;
+}
+.rpt-cat-pill {
+    padding: 7px 14px; border-radius: 99px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(15, 19, 30, 0.7);
+    color: var(--text-secondary); font-size: 0.78rem; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 7px;
+    transition: all 0.2s ease;
+}
+.rpt-cat-pill:hover { border-color: rgba(139, 92, 246, 0.45); color: #fff; }
+.rpt-cat-pill.active {
+    background: rgba(139, 92, 246, 0.22);
+    border-color: rgba(167, 139, 250, 0.65);
+    color: #fff; box-shadow: 0 0 14px rgba(139, 92, 246, 0.25);
+}
+.rpt-alert-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: #f59e0b;
+    box-shadow: 0 0 8px #f59e0b;
+}
+.rpt-alert-dot.danger { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+
+.rpt-workspace {
+    display: grid;
+    grid-template-columns: 330px 1fr;
+    gap: 18px;
+    align-items: start;
+}
+.rpt-sidebar {
+    background: rgba(9, 12, 20, 0.6);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    max-height: 74vh; overflow-y: auto; padding: 12px;
+}
+.rpt-folder-group { margin-bottom: 14px; }
+.rpt-folder-head {
+    font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700;
+    color: #a5b4fc; padding: 4px 8px 6px; text-transform: uppercase;
+    letter-spacing: 0.4px; display: flex; justify-content: space-between;
+}
+.rpt-item {
+    padding: 11px 12px; border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    background: rgba(255, 255, 255, 0.02);
+    margin-bottom: 7px; cursor: pointer; transition: all 0.18s ease;
+}
+.rpt-item:hover { background: rgba(139, 92, 246, 0.09); border-color: rgba(139, 92, 246, 0.3); }
+.rpt-item.active {
+    background: rgba(139, 92, 246, 0.18);
+    border-color: rgba(167, 139, 250, 0.65);
+    box-shadow: 0 4px 14px rgba(139, 92, 246, 0.2);
+}
+.rpt-item-top { display: flex; align-items: center; gap: 8px; font-size: 0.82rem; font-weight: 700; color: #f8fafc; }
+.rpt-item-sum { font-family: var(--font-mono); font-size: 0.72rem; color: #94a3b8; margin-top: 4px; }
+.rpt-item-meta { display: flex; justify-content: space-between; font-size: 0.68rem; color: #64748b; margin-top: 5px; }
+
+.rpt-detail {
+    background: rgba(9, 12, 20, 0.6);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 20px; min-height: 460px;
+}
+.rpt-detail-head {
+    display: flex; justify-content: space-between; align-items: flex-start;
+    gap: 12px; flex-wrap: wrap; padding-bottom: 14px;
+    border-bottom: 1px solid var(--border-subtle); margin-bottom: 16px;
+}
+.rpt-visual-row {
+    display: grid; grid-template-columns: 1fr 270px; gap: 16px; margin-bottom: 18px; align-items: center;
+}
+.rpt-chart-box {
+    background: rgba(15, 19, 32, 0.75); border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md); padding: 14px; height: 220px; position: relative;
+}
+.rpt-alert-box {
+    border-radius: 10px; padding: 12px 15px; margin-bottom: 12px; font-size: 0.8rem;
+}
+.rpt-alert-box.warn { background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.35); color: #fcd34d; }
+.rpt-alert-box.danger { background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; }
+.rpt-alert-box ul { margin: 6px 0 0 18px; font-family: var(--font-mono); font-size: 0.74rem; color: #e2e8f0; }
+
+.rpt-subtabs { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+.rpt-subtab {
+    padding: 5px 12px; border-radius: 8px; font-size: 0.75rem; font-weight: 600;
+    border: 1px solid var(--border-subtle); background: rgba(255, 255, 255, 0.03);
+    color: var(--text-secondary); cursor: pointer;
+}
+.rpt-subtab.active { background: rgba(139, 92, 246, 0.22); border-color: rgba(139, 92, 246, 0.55); color: #fff; }
+.rpt-raw-pre {
+    background: rgba(5, 7, 12, 0.85); border: 1px solid var(--border-subtle);
+    border-radius: 10px; padding: 16px; font-family: var(--font-mono);
+    font-size: 0.76rem; color: #cbd5e1; max-height: 55vh; overflow: auto;
+    white-space: pre-wrap; word-break: break-word; line-height: 1.55;
+}
+@media (max-width: 960px) {
+    .rpt-workspace { grid-template-columns: 1fr; }
+    .rpt-visual-row { grid-template-columns: 1fr; }
+}
+ 
+ </style>
 </head>
 <body>
 
@@ -1184,6 +1312,9 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
     </button>
     <button class="tab-btn" data-tab="tab-fk-orders">
         <i class="ri-shopping-bag-3-line"></i> Flipkart Orders
+    </button>
+    <button class="tab-btn" data-tab="tab-reports">
+        <i class="ri-bar-chart-grouped-line"></i> Reports
     </button>
 </div>
 </nav>
@@ -1819,90 +1950,6 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
 
 
 
-<div class="module-card" id="waCard" style="margin-top:24px;">
-    <div class="module-header">
-        <div class="step-circle" style="background: rgba(37,211,102,0.15); color: #25d366;">&#128172;</div>
-        <span class="module-title">
-            WhatsApp Sync
-            <span class="status-pill pill-pending" id="waPill">Ready</span>
-        </span>
-    </div>
-    <p class="module-desc">
-        Downloads media from a WhatsApp Web group chat into the correct order folders.
-        Messages follow the pattern: <em>images/documents → 4-digit order ID</em>.
-        Media above each order ID is saved into the matching folder.
-    </p>
-<div class="form-row" style="margin-bottom:14px;">
-    <div class="form-group">
-        <label for="waBaseFolder">Base Folder</label>
-        <input type="text" class="form-input" id="waBaseFolder" placeholder="e.g. D:\Orders\WhatsApp">
-    </div>
-    <div>
-        <button id="waSaveFolder" class="btn btn-primary" style="padding:10px 18px;">&#128190; Save</button>
-    </div>
-</div>
-    <div class="form-row" style="margin-bottom:14px;">
-        <div class="form-group">
-            <label for="waGroup">Group Name</label>
-            <input type="text" class="form-input" id="waGroup" placeholder="e.g. Print Orders">
-        </div>
-        <div>
-            <button id="waSaveGroup" class="btn btn-primary" style="padding:10px 18px;">&#128190; Save</button>
-        </div>
-    </div>
-
-    <div class="form-row">
-        <div>
-            <button id="waLaunchBtn" class="btn btn-outline" style="padding:10px 18px; background: rgba(37,211,102,0.08); border-color: rgba(37,211,102,0.3); color: #25d366;">&#127760; Launch WhatsApp</button>
-        </div>
-        <div>
-            <button id="waSyncBtn" class="btn btn-success" style="background: #25d366; border-color: #25d366;">&#9654; Sync Media</button>
-        </div>
-        <div>
-            <button id="waStopBtn" class="btn btn-outline" style="padding:10px 16px; display:none; color: #f87171; border-color: rgba(239,68,68,0.3);">&#9724; Stop</button>
-        </div>
-    </div>
-
-    <div id="waBrowserStatus" style="margin-top:10px; font-size:.78rem; color: #888;"></div>
-
-    <div class="progress-section" id="waProgress" style="display:none;">
-        <div class="stage-timeline" id="waStages">
-            <span class="stage-chip" data-stage="browser">Browser</span>
-            <span class="stage-chip" data-stage="login">Login</span>
-            <span class="stage-chip" data-stage="navigate">Navigate</span>
-            <span class="stage-chip" data-stage="scan">Scan</span>
-            <span class="stage-chip" data-stage="download">Download</span>
-            <span class="stage-chip" data-stage="done">Done</span>
-        </div>
-
-        <div style="margin-top:14px;">
-            <div class="progress-bar-wrap">
-                <div class="progress-bar-fill" id="waBar"></div>
-                <div class="progress-pct" id="waPct">0%</div>
-            </div>
-        </div>
-
-        <div class="progress-meta">
-            <div class="progress-stage">
-                <div class="stage-dot" id="waDot"></div>
-                <span id="waStageLabel">Starting...</span>
-            </div>
-        </div>
-
-        <div class="progress-detail" id="waDetail"></div>
-    </div>
-
-    <div class="summary-card" id="waSummary" style="display:none;">
-        <h4>&#10003; WhatsApp Sync Complete</h4>
-        <div class="summary-grid">
-            <div class="summary-item">Orders Found: <span id="waSumOrders">-</span></div>
-            <div class="summary-item">Matched: <span id="waSumMatched">-</span></div>
-            <div class="summary-item">Downloaded: <span id="waSumDownloaded">-</span></div>
-            <div class="summary-item">Not Found: <span id="waSumNotFound">-</span></div>
-            <div class="summary-item">Time: <span id="waSumTime">-</span></div>
-        </div>
-    </div>
-</div>
 
 
 </div>
@@ -1923,7 +1970,7 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
     <p class="module-desc">
       Upload the <strong>Order CSV</strong> downloaded from Flipkart Seller Hub 
       (To Pack -> Other Actions -> Download Order List). Creates order folders 
-      named <em>BuyerName-XXXX</em> and tracks processed orders in <code>FlipkartReport.txt</code>.
+      named <em>BuyerName-XXXX</em> and tracks processed orders in <code>Flipkart_Orders_Report.txt</code>.
     </p>
 
     <!-- Base folder -->
@@ -1982,16 +2029,16 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
     &#128172; WhatsApp Archived Chats &rarr; Order Folders
     <span class="status-pill pill-pending" id="fkoWaPill">Idle</span>
   </div>
-  <p class="module-desc" style="margin-left:0;">
+  <!-- <p class="module-desc" style="margin-left:0;">
     Goes through every <strong>archived</strong> WhatsApp chat (bottom of the list first), reads the
     Flipkart order id (<em>OD…</em>) from the customer's screenshots or messages, matches it with
-    <code>FlipkartReport.txt</code> and the <em>BuyerName-XXXX</em> folder in the Base Folder above,
+    <code>Flipkart_Orders_Report.txt</code> and the <em>BuyerName-XXXX</em> folder in the Base Folder above,
     saves all photos &amp; documents the customer sent into that folder and <strong>unarchives</strong>
     the chat. No / several / unknown order ids or failed downloads &rarr; the chat stays archived and is
     <strong>marked unread</strong>. Every chat is logged in <code>WhatsAppMediaReport.csv</code>.<br>
     1. <em>Process FLIPKART WhatsApp Chats</em> opens WhatsApp Web (scan the QR code the first time) and
     checks it is ready; you can close that browser afterwards. 2. <em>Run WhatsApp Automation</em> does the work.
-  </p>
+  </p> -->
 <div class="form-row" style="flex-wrap:wrap; align-items:center; margin-bottom:12px;">
     <button id="fkoWaCheckBtn" class="btn btn-primary">&#128241; Process FLIPKART WhatsApp Chats</button>
     <button id="fkoWaRunBtn" class="btn btn-success">&#9654; Run WhatsApp Automation</button>
@@ -2093,6 +2140,24 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
             style="padding:5px 12px; font-size:.76rem; color:#f87171; border-color:rgba(248,113,113,0.35);">
       Failed <span class="count-badge" id="fkoWaCntFailed" style="margin-left:4px; background:rgba(248,113,113,0.15); color:#f87171; border-color:rgba(248,113,113,0.3);">0</span>
     </button>
+    <button type="button" class="btn btn-outline fko-wa-filter" data-filter="not_in_report"
+            style="padding:5px 12px; font-size:.76rem; color:#38bdf8; border-color:rgba(56,189,248,0.35);">
+      Not in Report <span class="count-badge" id="fkoWaCntNotInReport" style="margin-left:4px; background:rgba(56,189,248,0.15); color:#38bdf8; border-color:rgba(56,189,248,0.3);">0</span>
+    </button>
+
+
+<button type="button" class="btn btn-outline fko-wa-filter" data-filter="no_order_id"
+            style="padding:5px 12px; font-size:.76rem; color:#fb923c; border-color:rgba(251,146,60,0.35);">
+      No Order ID <span class="count-badge" id="fkoWaCntNoOid" style="margin-left:4px; background:rgba(251,146,60,0.15); color:#fb923c; border-color:rgba(251,146,60,0.3);">0</span>
+    </button>
+    <button type="button" class="btn btn-outline fko-wa-filter" data-filter="multi_order_id"
+            style="padding:5px 12px; font-size:.76rem; color:#c084fc; border-color:rgba(192,132,252,0.35);">
+      Multiple Order IDs <span class="count-badge" id="fkoWaCntMultiOid" style="margin-left:4px; background:rgba(192,132,252,0.15); color:#c084fc; border-color:rgba(192,132,252,0.3);">0</span>
+    </button>
+
+<input type="search" id="fkoWaSearch" class="form-input"
+           placeholder="Search number, order ID, notes…"
+           style="margin-left:auto; min-width:210px; max-width:280px; padding:5px 10px; font-size:.76rem;" />
   </div>
 
   <div id="fkoWaTableWrap" style="display:none; max-height:460px; overflow:auto;">
@@ -2116,7 +2181,211 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
   </div>
 </div>
 
+<!-- ===================== Reporting Hub ===================== -->
+<div class="tab-panel" id="tab-reports">
+  <div class="module-card" id="rptCard">
+    <div class="module-header">
+      <div class="step-circle" style="background:linear-gradient(135deg,#0d9488,#2dd4bf);">
+        <i class="ri-bar-chart-grouped-line"></i>
+      </div>
+      <span class="module-title">
+        Reporting Hub
+        <span class="status-pill pill-pending" id="rptPill">Ready</span>
+      </span>
+    </div>
+    <p class="module-desc">
+      Unified overview of all reports generated across <strong>Flipkart</strong> (<code>ship-1-1</code>),
+      <strong>Amazon</strong> (<code>ship-DD-MM</code>), <strong>Amazon WhatsApp</strong> (<code>ship-3-3</code>),
+      and <strong>4x6 Orders</strong> (<code>ship-4-6</code>).
+    </p>
 
+    <div class="form-row">
+      <div class="form-group">
+        <label for="rptBase">Base Folder</label>
+        <input type="text" class="form-input" id="rptBase" placeholder="C:\Users\you\Desktop\Orders">
+      </div>
+      <div>
+        <button id="rptSaveBase" class="btn btn-primary" style="padding:10px 18px;">&#128190; Save</button>
+      </div>
+      <div>
+        <button id="rptRefresh" class="btn btn-outline" style="padding:10px 16px;">&#8635; Scan Reports</button>
+      </div>
+
+      <div>
+        <button id="rptGenFkFinal" class="btn btn-success" style="padding:10px 16px;"
+          title="Scan ship-1-1-image & ship-4-6-image to generate Final_FLIPKART_PROCESSED_REPORT.txt">
+          &#9654; Generate Final FK Report
+        </button>
+      </div>
+    </div>
+
+    <!-- Executive Overview Strip -->
+    <div class="rpt-kpi-strip" id="rptOverviewStrip" style="display:none;">
+      <div class="rpt-kpi-card">
+        <div class="rpt-kpi-label">Reports Found</div>
+        <div class="rpt-kpi-val" id="rptOvCount">0</div>
+        <div class="rpt-kpi-sub">Across all ship folders</div>
+      </div>
+      <div class="rpt-kpi-card">
+        <div class="rpt-kpi-label">Total Boards</div>
+        <div class="rpt-kpi-val" id="rptOvBoards" style="color:#a78bfa;">0</div>
+        <div class="rpt-kpi-sub" id="rptOvOrders">0 unique orders</div>
+      </div>
+      <div class="rpt-kpi-card">
+        <div class="rpt-kpi-label">Label Match Rate</div>
+        <div class="rpt-kpi-val" id="rptOvMatch" style="color:#34d399;">—</div>
+        <div class="rpt-kpi-sub" id="rptOvMatchSub">No label reports yet</div>
+      </div>
+      <div class="rpt-kpi-card">
+        <div class="rpt-kpi-label">Attention Alerts</div>
+        <div class="rpt-kpi-val" id="rptOvAlerts" style="color:#fbbf24;">0</div>
+        <div class="rpt-kpi-sub">Missed / Odd / Empty / Failed</div>
+      </div>
+    </div>
+
+    <!-- Category Pills -->
+    <div class="rpt-cat-bar" id="rptCatBar" style="display:none;"></div>
+
+    <!-- Master-Detail Workspace -->
+    <div class="rpt-workspace" id="rptWorkspace" style="display:none;">
+      <div class="rpt-sidebar" id="rptSidebar"></div>
+
+      <div class="rpt-detail" id="rptDetail">
+        <div style="text-align:center; color:#64748b; padding:90px 20px;">
+          <i class="ri-file-chart-line" style="font-size:2.4rem; display:block; margin-bottom:10px; opacity:.5;"></i>
+          Select any report on the left to inspect its summary, chart, alerts, and table.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== Wholesome Report (C:\PIXLUVREPORTS) ===================== -->
+  <div class="module-card" id="wsCard">
+    <div class="module-header">
+      <div class="step-circle" style="background:linear-gradient(135deg,#6366f1,#a855f7);">
+        <i class="ri-database-2-line"></i>
+      </div>
+      <span class="module-title">
+        Wholesome Daily Report
+        <span class="status-pill pill-done" id="wsPill">C:\PIXLUVREPORTS</span>
+      </span>
+    </div>
+    <p class="module-desc">
+      Permanent daily ledger stored in <code>C:\PIXLUVREPORTS</code>. Auto-updates after every WeTransfer run
+      (latest run replaces today's entry). Filter by <strong>Day</strong>, <strong>Whole Month</strong>, or
+      <strong>Date Range</strong>.
+    </p>
+
+    <div class="form-row" style="margin-bottom:14px;">
+      <div class="form-group" style="max-width:170px;">
+        <label for="wsMode">Filter Mode</label>
+        <select class="form-input" id="wsMode">
+          <option value="day">Single Day</option>
+          <option value="month" selected>Whole Month</option>
+          <option value="range">Date Range</option>
+          <option value="all">All Time</option>
+        </select>
+      </div>
+      <div class="form-group" id="wsDayWrap" style="max-width:175px; display:none;">
+        <label for="wsDay">Date</label>
+        <input type="date" class="form-input" id="wsDay">
+      </div>
+      <div class="form-group" id="wsMonthWrap" style="max-width:175px;">
+        <label for="wsMonth">Month</label>
+        <input type="month" class="form-input" id="wsMonth">
+      </div>
+      <div class="form-group" id="wsStartWrap" style="max-width:165px; display:none;">
+        <label for="wsStart">From Date</label>
+        <input type="date" class="form-input" id="wsStart">
+      </div>
+      <div class="form-group" id="wsEndWrap" style="max-width:165px; display:none;">
+        <label for="wsEnd">To Date</label>
+        <input type="date" class="form-input" id="wsEnd">
+      </div>
+      <div>
+        <button id="wsFilterBtn" class="btn btn-primary" style="padding:10px 16px;">&#128269; View</button>
+      </div>
+      <div>
+        <button id="wsExportBtn" class="btn btn-success" style="padding:10px 16px;"
+          title="Recalculate today's summary and replace today's entry in C:\PIXLUVREPORTS">
+          &#128190; Export Today
+        </button>
+      </div>
+      <div>
+        <a id="wsCsvBtn" class="btn btn-outline" style="padding:10px 14px;" href="/reports/wholesome/download-csv">
+          <i class="ri-download-2-line"></i> CSV
+        </a>
+      </div>
+    </div>
+
+    <!-- Segregated KPI Strip -->
+    <div class="rpt-kpi-strip" id="wsKpiStrip">
+      <div class="rpt-kpi-card">
+        <div class="rpt-kpi-label">Total Boards</div>
+        <div class="rpt-kpi-val" id="wsTotBoards" style="color:#a78bfa;">0</div>
+        <div class="rpt-kpi-sub" id="wsBoardsSplit">AMZ: 0 &middot; FK: 0</div>
+      </div>
+      <div class="rpt-kpi-card">
+        <div class="rpt-kpi-label">Total Orders</div>
+        <div class="rpt-kpi-val" id="wsTotOrders" style="color:#38bdf8;">0</div>
+        <div class="rpt-kpi-sub" id="wsOrdersSplit">AMZ: 0 &middot; FK: 0</div>
+      </div>
+      <div class="rpt-kpi-card">
+        <div class="rpt-kpi-label">Total Empty Orders</div>
+        <div class="rpt-kpi-val" id="wsTotEmpty" style="color:#f87171;">0</div>
+        <div class="rpt-kpi-sub" id="wsEmptySplit">AMZ: 0 &middot; FK: 0</div>
+      </div>
+      <div class="rpt-kpi-card">
+        <div class="rpt-kpi-label">Days in Filter</div>
+        <div class="rpt-kpi-val" id="wsTotDays" style="color:#34d399;">0</div>
+        <div class="rpt-kpi-sub">Saved in C:\PIXLUVREPORTS</div>
+      </div>
+    </div>
+
+    <!-- Daily Trend Chart (Amazon vs Flipkart) -->
+    <div id="wsChartWrap" style="margin-bottom:18px; padding:16px; border-radius:12px;
+         background:rgba(15, 19, 32, 0.78); border:1px solid var(--border-subtle); display:none;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+        <div style="font-size:.86rem; font-weight:700; color:#e2e8f0; display:flex; align-items:center; gap:8px;">
+          <i class="ri-line-chart-line" style="color:#a78bfa;"></i>
+          Daily Trend — Amazon vs Flipkart
+        </div>
+        <div style="display:flex; gap:6px;" id="wsChartTabs">
+          <button type="button" class="rpt-subtab active" data-metric="boards">Boards</button>
+          <button type="button" class="rpt-subtab" data-metric="orders">Orders</button>
+          <button type="button" class="rpt-subtab" data-metric="both">Combined</button>
+        </div>
+      </div>
+      <div style="position:relative; height:260px; width:100%;">
+        <canvas id="wsTrendCanvas"></canvas>
+      </div>
+    </div>
+
+    <!-- Daily Breakdown Table -->
+    <div class="table-wrap" style="max-height:380px;">
+      <table>
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>AMZ Boards</th>
+            <th>FK Boards</th>
+            <th>Total Boards</th>
+            <th>AMZ Orders</th>
+            <th>FK Orders</th>
+            <th>Total Orders</th>
+            <th>AMZ Empty</th>
+            <th>FK Empty</th>
+            <th>Total Empty</th>
+            <th>Last Updated</th>
+          </tr>
+        </thead>
+        <tbody id="wsTbody">
+          <tr><td colspan="11" style="text-align:center;color:#64748b;padding:20px;">No entries saved yet. Click "Export Today" to record today's summary.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
 
 
 
@@ -2193,7 +2462,6 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
 
 
 
-  </div>
 
   <div class="form-row" style="margin-bottom:14px;">
     <div class="form-group">
@@ -2231,14 +2499,14 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
   <button id="m5EmptyBtn" class="btn btn-outline" disabled
     style="padding:10px 16px; background:rgba(248,113,113,0.1);
               border-color:rgba(248,113,113,0.4); color:#f87171;"
-    title="Find empty order folders and write their FlipkartReport.txt rows to emptyOrder.txt">&#128237; Filter Empty Orders</button>
+    title="Find empty order folders and write their Flipkart_Orders_Report.txtrows to flipkart_EmptyOrder.txt">&#128237; Filter Empty Orders</button>
 </div>
 
 <div>
   <button id="m5TicketBtn" class="btn btn-outline" disabled
     style="padding:10px 16px; background:rgba(248,113,113,0.1);
               border-color:rgba(40,116,240,0.4); color:#5b9bff;"
-    title="Find empty order folders and write their FlipkartReport.txt rows to emptyOrder.txt">&#128237; Raise FK TCKT</button>
+    title="Find empty order folders and write their Flipkart_Orders_Report.txtrows to flipkart_EmptyOrder.txt">&#128237; Raise FK TCKT</button>
 </div>
     <!-- <div>
             <button id="m5WaBtn" class="btn btn-outline"
@@ -2487,7 +2755,7 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
 </div>
 </div>
 
-
+</div>
 <div id="galOverlay" class="gal-overlay" style="display:none;">
   <div class="gal-header">
     <div class="gal-title">
@@ -3992,7 +4260,7 @@ $sortBtn.addEventListener('click', function () {
     });
 });
 
-/* — Filter Empty Orders → emptyOrder.txt — */
+/* — Filter Empty Orders → flipkart_EmptyOrder.txt — */
 var $emptyBtn    = document.getElementById('m5EmptyBtn');
 var $emptyResult = document.getElementById('m5EmptyResult');
 
@@ -4019,7 +4287,7 @@ $emptyBtn.addEventListener('click', function () {
     var html = '<strong style="color:#f87171;">Total empty orders: ' + d.empty_count + '</strong>' +
                '<br>Saved to <span class="code-name">' + escH5(d.file) + '</span>';
     if (!d.report_found) {
-      html += '<br><span style="color:#fbbf24;">&#9888; FlipkartReport.txt not found in the ship folder or its parent.</span>';
+      html += '<br><span style="color:#fbbf24;">&#9888; Flipkart_Orders_Report.txtnot found in the ship folder or its parent.</span>';
     }
     if (d.matched.length) {
       html += '<br><br>' + d.matched.map(function (m) {
@@ -4027,7 +4295,7 @@ $emptyBtn.addEventListener('click', function () {
       }).join('<br>');
     }
     if (d.not_found.length) {
-      html += '<br><br><span style="color:#fbbf24;">Not found in FlipkartReport.txt: ' +
+      html += '<br><br><span style="color:#fbbf24;">Not found in Flipkart_Orders_Report.txt: ' +
               d.not_found.map(escH5).join(', ') + '</span>';
     }
     $emptyResult.innerHTML = html;
@@ -4044,7 +4312,7 @@ $emptyBtn.addEventListener('click', function () {
 
 
 
-/* — Raise Flipkart Tickets for orders in emptyOrder.txt — */
+/* — Raise Flipkart Tickets for orders in flipkart_EmptyOrder.txt — */
 var $ticketBtn    = document.getElementById('m5TicketBtn');
 var $ticketResult = document.getElementById('m5TicketResult');
 var $ticketStatus = document.getElementById('m5TicketStatus');
@@ -4074,7 +4342,7 @@ $ticketBtn.addEventListener('click', function () {
   }
   var shipFolder = $ship.value;
   if (!shipFolder) { alert('Select a ship folder first.'); return; }
-  if (!confirm('Raise a Flipkart Seller Hub ticket for every order in emptyOrder.txt of this ship folder?\n\n' +
+  if (!confirm('Raise a Flipkart Seller Hub ticket for every order in flipkart_EmptyOrder.txt of this ship folder?\n\n' +
                'Orders already listed in ticketRaised.txt are skipped.')) return;
 
   $ticketBtn.disabled = true;
@@ -4097,7 +4365,7 @@ $ticketBtn.addEventListener('click', function () {
     ticketTaskId = d.task_id;
     $ticketBtn.disabled = false;
     $ticketBtn.innerHTML = '&#9632; Stop Tickets';
-    $ticketStatus.textContent = d.order_count + ' order(s) in emptyOrder.txt, ' +
+    $ticketStatus.textContent = d.order_count + ' order(s) in flipkart_EmptyOrder.txt, ' +
                                 d.pending + ' to raise…';
 
     ticketES = new EventSource('/flipkart-ticket/progress/' + encodeURIComponent(d.task_id));
@@ -7179,7 +7447,7 @@ $saveFolder.addEventListener('click', function() {
       setPill('pill-done', 'Ready');
       setStatus('<span style="color:#4ade80;">&#10004; WhatsApp is logged in' +
         (r.me ? ' as +' + esc(r.me) : '') + ' and synced.</span> ' +
-        'Archived chats: <strong>' + r.archived + '</strong> &middot; Orders in FlipkartReport.txt: <strong>' +
+        'Archived chats: <strong>' + r.archived + '</strong> &middot; Orders in Flipkart_Orders_Report.txt: <strong>' +
         r.orders + '</strong> &middot; Folders: <strong>' + r.folders + '</strong><br>' +
         'You can close the browser now and click <em>Run WhatsApp Automation</em>.');
       return;
@@ -7343,10 +7611,14 @@ $saveFolder.addEventListener('click', function() {
   var $summary    = document.getElementById('fkoWaSummary');
   var $filterBar  = document.getElementById('fkoWaFilterBar');
   var $filterBtns = document.querySelectorAll('.fko-wa-filter');
+  var $search     = document.getElementById('fkoWaSearch');
   var $cntAll     = document.getElementById('fkoWaCntAll');
   var $cntDone    = document.getElementById('fkoWaCntDone');
   var $cntPartial = document.getElementById('fkoWaCntPartial');
   var $cntFailed  = document.getElementById('fkoWaCntFailed');
+  var $cntNoOid   = document.getElementById('fkoWaCntNoOid');
+  var $cntMultiOid = document.getElementById('fkoWaCntMultiOid');
+  var $cntNotInReport = document.getElementById('fkoWaCntNotInReport');
   var $wrap       = document.getElementById('fkoWaTableWrap');
   var $tbody      = document.getElementById('fkoWaTbody');
   var CHECK_HTML  = $checkBtn.innerHTML;
@@ -7354,10 +7626,45 @@ $saveFolder.addEventListener('click', function() {
   var VIEW_HTML   = $viewBtn.innerHTML;
   var taskId = null, taskKind = null, es = null, rowNo = 0;
   var activeFilter = 'all';
-  var filterCounts = { all: 0, done: 0, partial: 0, failed: 0 };
+  var searchQuery = '';
+  var filterCounts = { all: 0, done: 0, partial: 0, failed: 0, no_order_id: 0, multi_order_id: 0, not_in_report: 0 };
 
   var COLORS = { done: '#4ade80', matched: '#4ade80', partial: '#fbbf24',
                  failed: '#f87171', error: '#f87171', skipped: '#9ca3af' };
+  var RE_NO_ORDER_ID    = /no flipkart order id/i;
+  var RE_MULTI_ORDER_ID = /different order ids found in this chat/i;
+  var RE_NOT_IN_REPORT  = /order id not found in/i;
+
+  function buildSearchText(r) {
+    var phone = String(r.phone || '');
+    var phoneDigits = phone.replace(/\D/g, '');
+    return [phone, phoneDigits, r.order_id || '', r.reason || '', r.method || '']
+      .join(' ')
+      .toLowerCase();
+  }
+
+  function rowMatchesFilter(bucket, reason, filter) {
+    if (!filter || filter === 'all') return true;
+    var text = String(reason || '');
+    if (filter === 'no_order_id') return RE_NO_ORDER_ID.test(text);
+    if (filter === 'multi_order_id') return RE_MULTI_ORDER_ID.test(text);
+    if (filter === 'not_in_report') return RE_NOT_IN_REPORT.test(text);
+    return bucket === filter;
+  }
+
+  function rowMatchesSearch(searchText, query) {
+    if (!query) return true;
+    var hay = String(searchText || '');
+    var terms = query.split(/\s+/);
+    for (var i = 0; i < terms.length; i++) {
+      if (terms[i] && hay.indexOf(terms[i]) === -1) return false;
+    }
+    return true;
+  }
+
+  function rowVisible(bucket, reason, searchText) {
+    return rowMatchesFilter(bucket, reason, activeFilter) && rowMatchesSearch(searchText, searchQuery);
+  }
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -7380,6 +7687,9 @@ $saveFolder.addEventListener('click', function() {
     $cntDone.textContent = filterCounts.done;
     $cntPartial.textContent = filterCounts.partial;
     $cntFailed.textContent = filterCounts.failed;
+    if ($cntNoOid) $cntNoOid.textContent = filterCounts.no_order_id;
+    if ($cntMultiOid) $cntMultiOid.textContent = filterCounts.multi_order_id;
+    if ($cntNotInReport) $cntNotInReport.textContent = filterCounts.not_in_report;
   }
 
   function applyFilter(filter) {
@@ -7388,7 +7698,8 @@ $saveFolder.addEventListener('click', function() {
       b.classList.toggle('active', b.dataset.filter === activeFilter);
     });
     $tbody.querySelectorAll('tr').forEach(function (tr) {
-      tr.style.display = (activeFilter === 'all' || tr.dataset.bucket === activeFilter) ? '' : 'none';
+      var show = rowVisible(tr.dataset.bucket, tr.dataset.reason, tr.dataset.search);
+      tr.style.display = show ? '' : 'none';
     });
   }
 
@@ -7396,10 +7707,19 @@ $saveFolder.addEventListener('click', function() {
     b.addEventListener('click', function () { applyFilter(b.dataset.filter); });
   });
 
+  if ($search) {
+    $search.addEventListener('input', function () {
+      searchQuery = $search.value.trim().toLowerCase();
+      applyFilter(activeFilter);
+    });
+  }
+
   function resetTable() {
     $tbody.innerHTML = '';
     rowNo = 0;
-    filterCounts = { all: 0, done: 0, partial: 0, failed: 0 };
+    searchQuery = '';
+    if ($search) $search.value = '';
+    filterCounts = { all: 0, done: 0, partial: 0, failed: 0, no_order_id: 0, multi_order_id: 0, not_in_report: 0 };
     updateFilterBadges();
     applyFilter('all');
     $filterBar.style.display = 'flex';
@@ -7416,8 +7736,13 @@ $saveFolder.addEventListener('click', function() {
   function addRow(r, autoScroll) {
     rowNo++;
     var bucket = statusBucket(r.status);
+    var reason = String(r.reason || '');
+    var searchText = buildSearchText(r);
     filterCounts.all++;
     if (bucket in filterCounts) filterCounts[bucket]++;
+    if (RE_NO_ORDER_ID.test(reason)) filterCounts.no_order_id++;
+    if (RE_MULTI_ORDER_ID.test(reason)) filterCounts.multi_order_id++;
+    if (RE_NOT_IN_REPORT.test(reason)) filterCounts.not_in_report++;
     updateFilterBadges();
 
     var media = r.saved != null && r.saved !== ''
@@ -7432,8 +7757,10 @@ $saveFolder.addEventListener('click', function() {
 
     var tr = document.createElement('tr');
     tr.dataset.bucket = bucket;
+    tr.dataset.reason = reason;
+    tr.dataset.search = searchText;
     tr.style.borderBottom = '1px solid rgba(255,255,255,0.05)';
-    if (activeFilter !== 'all' && bucket !== activeFilter) tr.style.display = 'none';
+    if (!rowVisible(bucket, reason, searchText)) tr.style.display = 'none';
     tr.innerHTML =
       '<td style="padding:5px 8px;">' + rowNo + '</td>' +
       '<td style="padding:5px 8px; white-space:nowrap;">' + esc(r.phone) +
@@ -7454,13 +7781,13 @@ $saveFolder.addEventListener('click', function() {
   function showResult(m) {
     var r = m.result;
     if (!r) return;
-  if (r.kind === 'check') {
+    if (r.kind === 'check') {
       setPill('pill-done', 'Ready');
       setStatus('<span style="color:#4ade80;">&#10004; WhatsApp is logged in' +
         (r.me ? ' as +' + esc(r.me) : '') + ' and synced' +
         (r.browsers_total > 1 ? ' (' + r.browsers_ready + '/' + r.browsers_total + ' browsers ready)' : '') +
         '.</span> ' +
-        'Archived chats: <strong>' + r.archived + '</strong> &middot; Orders in FlipkartReport.txt: <strong>' +
+        'Archived chats: <strong>' + r.archived + '</strong> &middot; Orders in Flipkart_Orders_Report.txt: <strong>' +
         r.orders + '</strong> &middot; Folders: <strong>' + r.folders + '</strong><br>' +
         'You can close the browser(s) now and click <em>Run WhatsApp Automation</em>.');
       return;
@@ -7527,7 +7854,7 @@ $saveFolder.addEventListener('click', function() {
   });
 
   function openRunDialog(base) {
-var limit = parseInt($limit.value, 10) || 0;
+    var limit = parseInt($limit.value, 10) || 0;
     var browsers = ($browsers ? parseInt($browsers.value, 10) : 2) || 2;
     dlgBody = { base_folder: base, dry_run: $dryRun.checked, reprocess: $reproc.checked,
                 limit: limit, browsers: browsers };
@@ -7633,6 +7960,728 @@ var limit = parseInt($limit.value, 10) || 0;
     if (taskId && taskKind !== 'run') return;
     start('run');
   });
+})();
+</script>
+
+<script>
+(function () {
+    document.querySelectorAll('#tabBar .tab-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            if (window.innerWidth <= 768) {
+                btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+            }
+        });
+    });
+})();
+</script>
+
+<script>
+(function () {
+  var $base      = document.getElementById('rptBase');
+  var $saveBase  = document.getElementById('rptSaveBase');
+  var $refresh   = document.getElementById('rptRefresh');
+  var $pill      = document.getElementById('rptPill');
+  var $ovStrip   = document.getElementById('rptOverviewStrip');
+  var $catBar    = document.getElementById('rptCatBar');
+  var $workspace = document.getElementById('rptWorkspace');
+  var $sidebar   = document.getElementById('rptSidebar');
+  var $detail    = document.getElementById('rptDetail');
+
+  var allReports = [];
+  var categories = {};
+  var activeCat = 'all';
+  var activeRelPath = null;
+  var activeChart = null;
+  var currentDetail = null;
+  var viewMode = 'visual'; // 'visual' | 'raw'
+  var activeTableIdx = 0;
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function loadBaseAndScan() {
+    fetch('/reports/base-folder')
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.folder) {
+          $base.value = d.folder;
+          scanReports();
+        }
+      })
+      .catch(function () {});
+  }
+
+  $saveBase.addEventListener('click', function () {
+    var folder = $base.value.trim();
+    if (!folder) return alert('Enter a base folder path.');
+    fetch('/reports/base-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder: folder })
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (d.error) return alert(d.error);
+      $base.value = d.folder;
+      alert('Reporting base folder saved!');
+      scanReports();
+    });
+  });
+
+  $refresh.addEventListener('click', scanReports);
+var $genFkFinal = document.getElementById('rptGenFkFinal');
+  if ($genFkFinal) {
+    $genFkFinal.addEventListener('click', function () {
+      var folder = $base.value.trim();
+      if (!folder) return alert('Enter and save a base folder first.');
+      $genFkFinal.disabled = true;
+      $genFkFinal.textContent = 'Generating...';
+      fetch('/reports/generate-flipkart-final', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ base_folder: folder })
+      })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.error) return alert(d.error);
+        alert('Final Flipkart Report generated! (' + d.processed + ' processed, ' + d.empty_cancelled + ' empty)');
+        activeRelPath = d.rel_path;
+        scanReports();
+        if (d.rel_path) openReport(d.rel_path);
+      })
+      .catch(function (e) { alert('Failed: ' + e.message); })
+      .finally(function () {
+        $genFkFinal.disabled = false;
+        $genFkFinal.innerHTML = '&#9654; Generate Final FK Report';
+      });
+    });
+  }
+  // Auto-refresh when switching to the Reports tab
+  var rptTabBtn = document.querySelector('#tabBar .tab-btn[data-tab="tab-reports"]');
+  if (rptTabBtn) {
+    rptTabBtn.addEventListener('click', function () {
+      if (!allReports.length) loadBaseAndScan();
+    });
+  }
+
+  function scanReports() {
+    $pill.className = 'status-pill pill-running';
+    $pill.textContent = 'Scanning';
+    fetch('/reports/scan')
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.error) {
+          $pill.className = 'status-pill pill-error';
+          $pill.textContent = 'Error';
+          return alert(d.error);
+        }
+        allReports = d.reports || [];
+        categories = d.categories || {};
+
+        var ov = d.overview || {};
+        document.getElementById('rptOvCount').textContent = ov.total_reports || 0;
+        document.getElementById('rptOvBoards').textContent = ov.total_boards || 0;
+        document.getElementById('rptOvOrders').textContent = (ov.total_pdf_orders || 0) + ' unique orders';
+        document.getElementById('rptOvMatch').textContent = ov.label_match_rate != null ? ov.label_match_rate + '%' : '—';
+        document.getElementById('rptOvMatchSub').textContent = ov.label_total
+          ? (ov.label_matched + ' / ' + ov.label_total + ' labels matched')
+          : 'No label reports found';
+        var $al = document.getElementById('rptOvAlerts');
+        $al.textContent = ov.total_alerts || 0;
+        $al.style.color = ov.total_alerts > 0 ? '#f87171' : '#34d399';
+
+        $ovStrip.style.display = 'grid';
+        $catBar.style.display = 'flex';
+        $workspace.style.display = 'grid';
+
+        $pill.className = 'status-pill pill-done';
+        $pill.textContent = allReports.length + ' reports';
+
+        renderCategoryPills();
+        renderSidebar();
+        if (allReports.length && !activeRelPath) {
+          openReport(allReports[0].rel_path);
+        }
+      })
+      .catch(function (e) {
+        $pill.className = 'status-pill pill-error';
+        $pill.textContent = 'Error';
+        alert('Scan failed: ' + e.message);
+      });
+  }
+
+  function renderCategoryPills() {
+    var order = ['flipkart', 'amazon', 'amazon_wa', 'orders_4x6', 'other'];
+    var totalAlerts = allReports.reduce(function (a, r) { return a + r.alert_count; }, 0);
+    var html = '<button type="button" class="rpt-cat-pill' + (activeCat === 'all' ? ' active' : '') + '" data-cat="all">' +
+      'All Reports <span class="count-badge">' + allReports.length + '</span>' +
+      (totalAlerts ? '<span class="rpt-alert-dot"></span>' : '') + '</button>';
+
+    order.forEach(function (key) {
+      var c = categories[key];
+      if (!c || (key === 'other' && c.count === 0)) return;
+      html += '<button type="button" class="rpt-cat-pill' + (activeCat === key ? ' active' : '') + '" data-cat="' + key + '">' +
+        '<span style="color:' + c.color + ';">&#9679;</span> ' + esc(c.label) +
+        ' <span style="opacity:.6;font-size:.7rem;">(' + esc(c.tag) + ')</span>' +
+        ' <span class="count-badge">' + c.count + '</span>' +
+        (c.alerts ? '<span class="rpt-alert-dot' + (c.has_danger ? ' danger' : '') + '"></span>' : '') +
+        '</button>';
+    });
+
+    $catBar.innerHTML = html;
+    $catBar.querySelectorAll('.rpt-cat-pill').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        activeCat = btn.dataset.cat;
+        renderCategoryPills();
+        renderSidebar();
+      });
+    });
+  }
+
+  function renderSidebar() {
+    var list = activeCat === 'all'
+      ? allReports
+      : allReports.filter(function (r) { return r.category === activeCat; });
+
+    if (!list.length) {
+      $sidebar.innerHTML = '<div style="text-align:center;color:#64748b;padding:30px 10px;font-size:.82rem;">No reports in this category.</div>';
+      return;
+    }
+
+    var groups = {};
+    list.forEach(function (r) {
+      var key = r.category_label + ' — ' + r.folder;
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(r);
+    });
+
+    var html = '';
+    Object.keys(groups).forEach(function (gKey) {
+      html += '<div class="rpt-folder-group"><div class="rpt-folder-head"><span>' + esc(gKey) + '</span><span>' + groups[gKey].length + '</span></div>';
+      groups[gKey].forEach(function (r) {
+        var isAct = r.rel_path === activeRelPath;
+        var alertBadge = r.alert_count
+          ? '<span style="margin-left:auto;font-size:.68rem;padding:1px 7px;border-radius:99px;' +
+            (r.has_danger ? 'background:rgba(239,68,68,.2);color:#f87171;' : 'background:rgba(245,158,11,.2);color:#fbbf24;') + '">' +
+            r.alert_count + ' alert' + (r.alert_count > 1 ? 's' : '') + '</span>'
+          : '';
+        html += '<div class="rpt-item' + (isAct ? ' active' : '') + '" data-rel="' + esc(r.rel_path) + '">' +
+          '<div class="rpt-item-top"><i class="' + esc(r.icon) + '" style="color:' + esc(r.color) + ';"></i>' +
+          '<span>' + esc(r.title) + '</span>' + alertBadge + '</div>' +
+          '<div class="rpt-item-sum">' + esc(r.quick_summary || r.filename) + '</div>' +
+          '<div class="rpt-item-meta"><span>' + esc(r.filename) + '</span><span>' + esc(r.modified) + '</span></div>' +
+          '</div>';
+      });
+      html += '</div>';
+    });
+
+    $sidebar.innerHTML = html;
+    $sidebar.querySelectorAll('.rpt-item').forEach(function (el) {
+      el.addEventListener('click', function () {
+        openReport(el.dataset.rel);
+      });
+    });
+  }
+
+  function openReport(relPath) {
+    activeRelPath = relPath;
+    activeTableIdx = 0;
+    renderSidebar();
+    $detail.innerHTML = '<div style="text-align:center;color:#94a3b8;padding:60px;">Loading report...</div>';
+
+    fetch('/reports/view', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rel_path: relPath })
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (d.error) {
+        $detail.innerHTML = '<div style="color:#f87171;padding:20px;">' + esc(d.error) + '</div>';
+        return;
+      }
+      currentDetail = d;
+      renderDetail();
+    })
+    .catch(function (e) {
+      $detail.innerHTML = '<div style="color:#f87171;padding:20px;">Failed: ' + esc(e.message) + '</div>';
+    });
+  }
+
+  function renderDetail() {
+    var d = currentDetail;
+    if (!d) return;
+    if (activeChart) { activeChart.destroy(); activeChart = null; }
+
+    var headHtml =
+      '<div class="rpt-detail-head">' +
+        '<div>' +
+          '<div style="font-size:1.08rem;font-weight:700;display:flex;align-items:center;gap:8px;">' +
+            '<i class="' + esc(d.icon) + '" style="color:' + esc(d.color) + ';"></i> ' + esc(d.title) +
+            '<span class="tag tag-variant">' + esc(d.category_label) + '</span>' +
+          '</div>' +
+          '<div style="font-family:var(--font-mono);font-size:.73rem;color:#94a3b8;margin-top:4px;">' +
+            esc(d.rel_path) + ' &middot; ' + esc(d.modified) + ' &middot; ' + d.size_kb + ' KB' +
+          '</div>' +
+        '</div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+          '<button type="button" class="btn btn-outline" id="rptToggleMode" style="padding:6px 12px;font-size:.75rem;">' +
+            (viewMode === 'visual' ? '<i class="ri-code-line"></i> Raw Text' : '<i class="ri-pie-chart-2-line"></i> Visual View') +
+          '</button>' +
+          '<button type="button" class="btn btn-outline" id="rptCopyRaw" style="padding:6px 12px;font-size:.75rem;">' +
+            '<i class="ri-file-copy-line"></i> Copy' +
+          '</button>' +
+          '<a class="btn btn-primary" style="padding:6px 12px;font-size:.75rem;" href="/reports/download?rel_path=' + encodeURIComponent(d.rel_path) + '">' +
+            '<i class="ri-download-2-line"></i> .txt' +
+          '</a>' +
+        '</div>' +
+      '</div>';
+
+    if (viewMode === 'raw') {
+      $detail.innerHTML = headHtml + '<pre class="rpt-raw-pre">' + esc(d.raw_text || '') + '</pre>';
+      bindDetailHeaderActions();
+      return;
+    }
+
+    // KPIs + Chart
+    var kpisHtml = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;">' +
+      (d.kpis || []).map(function (k) {
+        return '<div class="rpt-kpi-card" style="padding:12px 14px;">' +
+          '<div class="rpt-kpi-label">' + esc(k.label) + '</div>' +
+          '<div class="rpt-kpi-val" style="font-size:1.25rem;color:' + esc(k.color || '#f8fafc') + ';">' + esc(k.value) + '</div>' +
+        '</div>';
+      }).join('') + '</div>';
+
+    var visualHtml = '<div class="rpt-visual-row">' + kpisHtml +
+      '<div class="rpt-chart-box"><canvas id="rptChartCanvas"></canvas></div></div>';
+
+    // Alerts
+    var alertsHtml = (d.alerts || []).map(function (a) {
+      return '<div class="rpt-alert-box ' + esc(a.level || 'warn') + '">' +
+        '<strong>&#9888; ' + esc(a.title) + '</strong>' +
+        (a.items && a.items.length ? '<ul>' + a.items.map(function (it) { return '<li>' + esc(it) + '</li>'; }).join('') + '</ul>' : '') +
+      '</div>';
+    }).join('');
+
+    // Tables
+    var tables = d.tables || [];
+    var tbl = tables[activeTableIdx] || tables[0];
+    var tableHtml = '';
+    if (tbl) {
+      var tabsBar = '<div class="rpt-subtabs">' +
+        tables.map(function (t, idx) {
+          return '<button type="button" class="rpt-subtab' + (idx === activeTableIdx ? ' active' : '') + '" data-tidx="' + idx + '">' + esc(t.title) + '</button>';
+        }).join('') +
+        '<input type="search" id="rptTableSearch" class="form-input" placeholder="Search rows (Order ID, buyer, folder...)" style="margin-left:auto;max-width:260px;padding:6px 10px;font-size:.76rem;">' +
+      '</div>';
+
+      var thead = '<thead><tr><th>#</th>' + tbl.columns.map(function (c) { return '<th>' + esc(c) + '</th>'; }).join('') + '</tr></thead>';
+      var tbody = '<tbody id="rptDetailTbody">' + renderTableRows(tbl.rows, '') + '</tbody>';
+      tableHtml = tabsBar + '<div class="table-wrap" style="max-height:360px;"><table>' + thead + tbody + '</table></div>';
+    }
+
+    $detail.innerHTML = headHtml + visualHtml + alertsHtml + tableHtml;
+    bindDetailHeaderActions();
+
+    // Bind subtabs & search
+    $detail.querySelectorAll('.rpt-subtab').forEach(function (b) {
+      b.addEventListener('click', function () {
+        activeTableIdx = parseInt(b.dataset.tidx, 10) || 0;
+        renderDetail();
+      });
+    });
+    var $search = document.getElementById('rptTableSearch');
+    if ($search && tbl) {
+      $search.addEventListener('input', function () {
+        var q = $search.value.trim().toLowerCase();
+        document.getElementById('rptDetailTbody').innerHTML = renderTableRows(tbl.rows, q);
+      });
+    }
+
+    // Render Chart.js visual
+    if (window.Chart && d.chart) {
+      var ctx = document.getElementById('rptChartCanvas');
+      if (ctx) {
+        activeChart = new Chart(ctx, {
+          type: d.chart.type || 'doughnut',
+          data: {
+            labels: d.chart.labels || [],
+            datasets: [{
+              data: d.chart.values || [],
+              backgroundColor: d.chart.colors || ['#8b5cf6', '#38bdf8', '#10b981', '#f59e0b'],
+              borderColor: '#0f1320',
+              borderWidth: 2
+            }]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+              legend: {
+                position: 'bottom',
+                labels: { color: '#cbd5e1', font: { size: 11, family: 'Plus Jakarta Sans' }, boxWidth: 10, padding: 8 }
+              },
+              title: {
+                display: true,
+                text: d.chart.title || '',
+                color: '#e2e8f0',
+                font: { size: 12, weight: '700', family: 'Plus Jakarta Sans' },
+                padding: { bottom: 6 }
+              }
+            },
+            scales: d.chart.type === 'bar' ? {
+              x: { ticks: { color: '#94a3b8', font: { size: 10 } }, grid: { display: false } },
+              y: { ticks: { color: '#94a3b8', precision: 0, font: { size: 10 } }, grid: { color: 'rgba(255,255,255,0.05)' } }
+            } : {}
+          }
+        });
+      }
+    }
+  }
+
+  function renderTableRows(rows, query) {
+    var filtered = !query ? rows : rows.filter(function (r) {
+      return r.join(' ').toLowerCase().indexOf(query) !== -1;
+    });
+    if (!filtered.length) {
+      return '<tr><td colspan="10" style="text-align:center;color:#64748b;padding:18px;">No matching rows.</td></tr>';
+    }
+    return filtered.map(function (r, idx) {
+      return '<tr><td>' + (idx + 1) + '</td>' + r.map(function (cell) {
+        return '<td>' + esc(cell) + '</td>';
+      }).join('') + '</tr>';
+    }).join('');
+  }
+
+  function bindDetailHeaderActions() {
+    var $tgl = document.getElementById('rptToggleMode');
+    if ($tgl) {
+      $tgl.addEventListener('click', function () {
+        viewMode = viewMode === 'visual' ? 'raw' : 'visual';
+        renderDetail();
+      });
+    }
+    var $copy = document.getElementById('rptCopyRaw');
+    if ($copy) {
+      $copy.addEventListener('click', function () {
+        if (!currentDetail) return;
+        navigator.clipboard.writeText(currentDetail.raw_text || '')
+          .then(function () { alert('Report copied to clipboard!'); })
+          .catch(function () { alert('Could not copy to clipboard.'); });
+      });
+    }
+  }
+
+  loadBaseAndScan();
+})();
+</script>
+
+<script>
+(function () {
+  var $mode      = document.getElementById('wsMode');
+  var $day       = document.getElementById('wsDay');
+  var $month     = document.getElementById('wsMonth');
+  var $start     = document.getElementById('wsStart');
+  var $end       = document.getElementById('wsEnd');
+  var $dayWrap   = document.getElementById('wsDayWrap');
+  var $monthWrap = document.getElementById('wsMonthWrap');
+  var $startWrap = document.getElementById('wsStartWrap');
+  var $endWrap   = document.getElementById('wsEndWrap');
+  var $filterBtn = document.getElementById('wsFilterBtn');
+  var $exportBtn = document.getElementById('wsExportBtn');
+  var $tbody     = document.getElementById('wsTbody');
+  var $rptBase   = document.getElementById('rptBase');
+  var $chartWrap = document.getElementById('wsChartWrap');
+  var $chartTabs = document.getElementById('wsChartTabs');
+
+  if (!$mode) return;
+
+  var wsChart = null;
+  var wsLastRows = [];
+  var wsChartMetric = 'boards'; // 'boards' | 'orders' | 'both'
+
+  // Default dates to today / current month
+  var now = new Date();
+  var yyyy = now.getFullYear();
+  var mm = String(now.getMonth() + 1).padStart(2, '0');
+  var dd = String(now.getDate()).padStart(2, '0');
+  $day.value = yyyy + '-' + mm + '-' + dd;
+  $month.value = yyyy + '-' + mm;
+  $start.value = yyyy + '-' + mm + '-01';
+  $end.value = yyyy + '-' + mm + '-' + dd;
+
+  function syncModeInputs() {
+    var m = $mode.value;
+    $dayWrap.style.display   = m === 'day'   ? '' : 'none';
+    $monthWrap.style.display = m === 'month' ? '' : 'none';
+    $startWrap.style.display = m === 'range' ? '' : 'none';
+    $endWrap.style.display   = m === 'range' ? '' : 'none';
+  }
+  $mode.addEventListener('change', function () {
+    syncModeInputs();
+    loadWholesome();
+  });
+  syncModeInputs();
+
+  if ($chartTabs) {
+    $chartTabs.querySelectorAll('.rpt-subtab').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        wsChartMetric = btn.dataset.metric || 'boards';
+        $chartTabs.querySelectorAll('.rpt-subtab').forEach(function (b) {
+          b.classList.toggle('active', b === btn);
+        });
+        renderWholesomeChart(wsLastRows);
+      });
+    });
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function renderWholesomeChart(rows) {
+    if (!window.Chart || !$chartWrap) return;
+    if (wsChart) { wsChart.destroy(); wsChart = null; }
+
+    if (!rows || !rows.length) {
+      $chartWrap.style.display = 'none';
+      return;
+    }
+    $chartWrap.style.display = 'block';
+
+    // Sort chronologically (oldest -> newest) for left-to-right trend
+    var chrono = rows.slice().sort(function (a, b) {
+      return String(a.date).localeCompare(String(b.date));
+    });
+
+    var labels    = chrono.map(function (r) { return r.date; });
+    var amzBoards = chrono.map(function (r) { return Number(r.amazon_boards) || 0; });
+    var fkBoards  = chrono.map(function (r) { return Number(r.flipkart_boards) || 0; });
+    var amzOrders = chrono.map(function (r) { return Number(r.amazon_orders) || 0; });
+    var fkOrders  = chrono.map(function (r) { return Number(r.flipkart_orders) || 0; });
+
+    var datasets = [];
+    if (wsChartMetric === 'boards') {
+      datasets = [
+        {
+          type: 'bar',
+          label: 'Amazon Boards',
+          data: amzBoards,
+          backgroundColor: 'rgba(251, 191, 36, 0.78)',
+          borderColor: '#fbbf24',
+          borderWidth: 1,
+          borderRadius: 6
+        },
+        {
+          type: 'bar',
+          label: 'Flipkart Boards',
+          data: fkBoards,
+          backgroundColor: 'rgba(96, 165, 250, 0.78)',
+          borderColor: '#60a5fa',
+          borderWidth: 1,
+          borderRadius: 6
+        }
+      ];
+    } else if (wsChartMetric === 'orders') {
+      datasets = [
+        {
+          type: 'bar',
+          label: 'Amazon Orders',
+          data: amzOrders,
+          backgroundColor: 'rgba(251, 191, 36, 0.78)',
+          borderColor: '#fbbf24',
+          borderWidth: 1,
+          borderRadius: 6
+        },
+        {
+          type: 'bar',
+          label: 'Flipkart Orders',
+          data: fkOrders,
+          backgroundColor: 'rgba(96, 165, 250, 0.78)',
+          borderColor: '#60a5fa',
+          borderWidth: 1,
+          borderRadius: 6
+        }
+      ];
+    } else {
+      // Combined: Bars for Boards, Lines on top for Orders
+      datasets = [
+        {
+          type: 'bar',
+          label: 'Amazon Boards',
+          data: amzBoards,
+          backgroundColor: 'rgba(251, 191, 36, 0.42)',
+          borderColor: '#fbbf24',
+          borderWidth: 1,
+          borderRadius: 5,
+          order: 2
+        },
+        {
+          type: 'bar',
+          label: 'Flipkart Boards',
+          data: fkBoards,
+          backgroundColor: 'rgba(96, 165, 250, 0.42)',
+          borderColor: '#60a5fa',
+          borderWidth: 1,
+          borderRadius: 5,
+          order: 2
+        },
+        {
+          type: 'line',
+          label: 'Amazon Orders',
+          data: amzOrders,
+          borderColor: '#f59e0b',
+          backgroundColor: '#f59e0b',
+          borderWidth: 2.5,
+          tension: 0.3,
+          pointRadius: 4,
+          order: 1
+        },
+        {
+          type: 'line',
+          label: 'Flipkart Orders',
+          data: fkOrders,
+          borderColor: '#38bdf8',
+          backgroundColor: '#38bdf8',
+          borderWidth: 2.5,
+          tension: 0.3,
+          pointRadius: 4,
+          order: 1
+        }
+      ];
+    }
+
+    var ctx = document.getElementById('wsTrendCanvas');
+    if (!ctx) return;
+
+    wsChart = new Chart(ctx, {
+      type: 'bar',
+      data: { labels: labels, datasets: datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: {
+            position: 'bottom',
+            labels: {
+              color: '#cbd5e1',
+              font: { size: 11, family: 'Plus Jakarta Sans' },
+              boxWidth: 12,
+              padding: 12
+            }
+          },
+          tooltip: {
+            backgroundColor: 'rgba(15, 19, 32, 0.95)',
+            titleColor: '#f8fafc',
+            bodyColor: '#cbd5e1',
+            borderColor: 'rgba(139, 92, 246, 0.45)',
+            borderWidth: 1,
+            padding: 10
+          }
+        },
+        scales: {
+          x: {
+            ticks: { color: '#94a3b8', font: { size: 11, family: 'JetBrains Mono' } },
+            grid: { display: false }
+          },
+          y: {
+            beginAtZero: true,
+            ticks: { color: '#94a3b8', precision: 0, font: { size: 11 } },
+            grid: { color: 'rgba(255, 255, 255, 0.06)' }
+          }
+        }
+      }
+    });
+  }
+
+  function loadWholesome() {
+    var qs = new URLSearchParams({
+      mode: $mode.value,
+      date: $day.value,
+      month: $month.value,
+      start: $start.value,
+      end: $end.value
+    });
+    fetch('/reports/wholesome/query?' + qs.toString())
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var t = d.totals || {};
+        document.getElementById('wsTotBoards').textContent = t.total_boards || 0;
+        document.getElementById('wsBoardsSplit').innerHTML =
+          '<span style="color:#fbbf24;">AMZ: ' + (t.amazon_boards || 0) + '</span> &middot; ' +
+          '<span style="color:#60a5fa;">FK: ' + (t.flipkart_boards || 0) + '</span>';
+
+        document.getElementById('wsTotOrders').textContent = t.total_orders || 0;
+        document.getElementById('wsOrdersSplit').innerHTML =
+          '<span style="color:#fbbf24;">AMZ: ' + (t.amazon_orders || 0) + '</span> &middot; ' +
+          '<span style="color:#60a5fa;">FK: ' + (t.flipkart_orders || 0) + '</span>';
+
+        document.getElementById('wsTotEmpty').textContent = t.total_empty || 0;
+        document.getElementById('wsEmptySplit').innerHTML =
+          '<span style="color:#fbbf24;">AMZ: ' + (t.amazon_empty || 0) + '</span> &middot; ' +
+          '<span style="color:#60a5fa;">FK: ' + (t.flipkart_empty || 0) + '</span>';
+
+        document.getElementById('wsTotDays').textContent = t.days || 0;
+
+        var rows = d.rows || [];
+        wsLastRows = rows;
+        renderWholesomeChart(rows);
+
+        if (!rows.length) {
+          $tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:#64748b;padding:20px;">No entries found for this filter.</td></tr>';
+          return;
+        }
+        $tbody.innerHTML = rows.map(function (r) {
+          return '<tr>' +
+            '<td><span class="code-name">' + esc(r.date) + '</span></td>' +
+            '<td style="color:#fbbf24;">' + r.amazon_boards + '</td>' +
+            '<td style="color:#60a5fa;">' + r.flipkart_boards + '</td>' +
+            '<td><strong>' + r.total_boards + '</strong></td>' +
+            '<td style="color:#fbbf24;">' + r.amazon_orders + '</td>' +
+            '<td style="color:#60a5fa;">' + r.flipkart_orders + '</td>' +
+            '<td><strong>' + r.total_orders + '</strong></td>' +
+            '<td style="color:#fbbf24;">' + r.amazon_empty + '</td>' +
+            '<td style="color:#60a5fa;">' + r.flipkart_empty + '</td>' +
+            '<td style="color:' + (r.total_empty > 0 ? '#f87171' : '#34d399') + ';font-weight:700;">' + r.total_empty + '</td>' +
+            '<td style="font-size:.72rem;color:#94a3b8;">' + esc(r.last_updated || '') + '</td>' +
+          '</tr>';
+        }).join('');
+      })
+      .catch(function (e) { alert('Could not load wholesome report: ' + e.message); });
+  }
+
+  $filterBtn.addEventListener('click', loadWholesome);
+
+  $exportBtn.addEventListener('click', function () {
+    var base = $rptBase ? $rptBase.value.trim() : '';
+    $exportBtn.disabled = true;
+    $exportBtn.textContent = 'Exporting...';
+    fetch('/reports/wholesome/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base_folder: base })
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (d.error) return alert(d.error);
+      var e = d.entry;
+      alert('Saved ' + e.date + ' to C:\\PIXLUVREPORTS (' + e.total_boards + ' boards, ' + e.total_orders + ' orders, ' + e.total_empty + ' empty)');
+      loadWholesome();
+    })
+    .catch(function (e) { alert('Export failed: ' + e.message); })
+    .finally(function () {
+      $exportBtn.disabled = false;
+      $exportBtn.innerHTML = '&#128190; Export Today';
+    });
+  });
+
+  loadWholesome();
 })();
 </script>
 </body>

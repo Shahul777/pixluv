@@ -27,7 +27,7 @@ SETTING_BASE_FOLDER = "amazon_download_base_folder"
 BROWSER_DATA_DIR = Path(__file__).parent / ".amazon_browser_data"
 SELLER_CENTRAL_URL = "https://sellercentral.amazon.in"
 ORDERS_URL = f"{SELLER_CENTRAL_URL}/orders-v3/ref=xx_myo_favb_xx?page=1"
-_SHIP_FOLDER_RE = re.compile(r"ship.*image",re.IGNORECASE)
+_SHIP_FOLDER_RE = re.compile(r"ship.*image", re.IGNORECASE)
 # --- Progress infrastructure --------------------------------------------------
 _pq: dict[str, queue.Queue] = {}
 _pq_lock = threading.Lock()
@@ -53,8 +53,9 @@ DAY_ABBREVS = {
 # --- Variant detection --------------------------------------------------------
 # Matches "4 x 3", "4x3", "4 x 3", "3 x 2" etc. in product title
 _VARIANT_RE = re.compile(r"(\d)\s*[xX]\s*(\d)")
-_VARIANT_PRIORITY = ["magnet","4x6", "3x2", "3x3"]
-_KNOWN_VARIANTS = {"4x3", "4x6", "3x2", "3x3","magnet"}
+_VARIANT_PRIORITY = ["magnet", "4x6", "3x2", "3x3"]
+_KNOWN_VARIANTS = {"4x3", "4x6", "3x2", "3x3", "magnet"}
+
 
 def _detect_variant_from_title(title: str) -> str:
 
@@ -81,7 +82,45 @@ def _detect_variant_from_title(title: str) -> str:
             return key
 
     return "4x3"  # default
+
+
+def _extract_photo_count_from_title(title: str) -> str:
+    """Extract the photo quantity from an Amazon product title.
+    Ignores variant dimensions (e.g. 4 X 3) and paper weight (e.g. 300 GSM).
+    Returns the count as a string (e.g. '90') or '' if not found.
+    """
+    if not title:
+        return ""
+
+    # 1. Explicit "Customised 90" / "Customized 90"
+    m = re.search(r"Customi[sz]ed\s+(\d+)", title, re.IGNORECASE)
+    if m:
+        return m.group(1)
+
+    # 2. Parenthetical quantity like "(90, 4 X 3)" or "(50 Photos)"
+    m = re.search(r"\(\s*(\d+)\s*(?:,|photos?|prints?|pcs?)\b", title, re.IGNORECASE)
+    if m:
+        return m.group(1)
+
+    # 3. Quantity before photo keywords or after "Pack/Set of"
+    m = re.search(
+        r"\b(\d+)\s+(?:Mini\s+)?(?:Photo|Polaroid|Print|Magnet)s?\b"
+        r"|(?:Pack|Set)\s+of\s+(\d+)\b",
+        title,
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1) or m.group(2)
+
+    # 4. Fallback: strip variant sizes (4x3, 4 X 3) and GSM (300 GSM), take first number left
+    cleaned = re.sub(r"\b\d+\s*[xX×]\s*\d+\b", " ", title)
+    cleaned = re.sub(r"\b\d+\s*GSM\b", " ", cleaned, flags=re.IGNORECASE)
+    m = re.search(r"\b(\d+)\b", cleaned)
+    return m.group(1) if m else ""
+
+
 REPORT_FILENAME = "amazonDownload_report.txt"
+
 
 def _parse_report_order_ids(base_folder: Path) -> set:
     """Parse the existing amazonDownload_report.txt and extract all order IDs (full 3-digit+ IDs)
@@ -105,6 +144,8 @@ def _parse_report_order_ids(base_folder: Path) -> set:
         pass
 
     return processed_ids
+
+
 def _sanitize_name(name: str) -> str:
     """Clean up buyer name for use in folder naming."""
     # Remove special characters, keep alphanumeric and spaces
@@ -117,6 +158,7 @@ def _sanitize_name(name: str) -> str:
     # Based on existing convention: shahul-1234, so use lowercase
     return name.strip().lower().replace(" ", "_")
 
+
 def _build_folder_name(name: str, order_id_4: str, variant: str, photo_count: str = "") -> str:
     """Build folder name based on variant type.
     4x3: name-XXXX
@@ -128,11 +170,12 @@ def _build_folder_name(name: str, order_id_4: str, variant: str, photo_count: st
         return f"{clean_name}-{order_id_4}"
     elif variant in ("3x2", "3x3") and photo_count:
         return f"{clean_name}-{order_id_4}-({photo_count})-{variant}"
-    
+
     elif variant == "magnet":
         return f"{clean_name}-{order_id_4}-magnet"
     else:
         return f"{clean_name}-{order_id_4}-{variant}"
+
 
 def _folder_exists(base_folder: Path, order_id_4: str, name: str, variant: str) -> bool:
     """Check if a folder for this order already exists in base folder or WhatsApp subfolder.
@@ -143,6 +186,7 @@ def _folder_exists(base_folder: Path, order_id_4: str, name: str, variant: str) 
 
     safe_name = _sanitize_name(name)
     tag = f"{safe_name}-{order_id_4}"
+
     def _scan(folder: Path) -> bool:
         if not folder.exists():
             return False
@@ -164,7 +208,6 @@ def _folder_exists(base_folder: Path, order_id_4: str, name: str, variant: str) 
         return True
     return False
 
-  
 
 # --- Queue helpers ------------------------------------------------------------
 
@@ -175,18 +218,22 @@ def _new_q(task_id: str) -> queue.Queue:
         _stop_flags[task_id] = False
     return q
 
+
 def _get_q(task_id: str) -> queue.Queue | None:
     with _pq_lock:
         return _pq.get(task_id)
+
 
 def _del_q(task_id: str):
     with _pq_lock:
         _pq.pop(task_id, None)
         _stop_flags.pop(task_id, None)
 
+
 def _is_stopped(task_id: str) -> bool:
     with _pq_lock:
         return _stop_flags.get(task_id, False)
+
 
 def _emit(q: queue.Queue, **kw):
     q.put(kw)
@@ -198,12 +245,13 @@ def _ensure_browser_dir():
     """Ensure the browser data directory exists."""
     BROWSER_DATA_DIR.mkdir(parents=True, exist_ok=True)
 
+
 def _launch_browser():
     """Launch a persistent Playwright browser context.
     Returns (playwright, browser, context) tuple.
     """
     global _playwright_instance, _browser_instance, _browser_context
-    
+
     with _browser_lock:
         if _browser_context is not None:
             try:
@@ -238,14 +286,15 @@ def _launch_browser():
         )
         _browser_context = context
         _browser_instance = None  # persistent context doesn't have separate browser
-        
+
         log.info("Browser launched with persistent context at %s", BROWSER_DATA_DIR)
         return pw, None, context
+
 
 def _close_browser():
     """Close the browser and playwright instance."""
     global _playwright_instance, _browser_instance, _browser_context
-    
+
     with _browser_lock:
         if _browser_context:
             try:
@@ -260,6 +309,7 @@ def _close_browser():
                 pass
             _playwright_instance = None
             _browser_instance = None
+
 
 def _is_logged_in(page) -> bool:
     """Check if the current page shows Seller Central logged-in state."""
@@ -278,6 +328,7 @@ def _is_logged_in(page) -> bool:
     except Exception:
         return False
 
+
 def _wait_for_login(page, q: queue.Queue, timeout: int = 300) -> bool:
     """Navigate to Seller Central and wait for user to log in if needed."""
     try:
@@ -291,8 +342,8 @@ def _wait_for_login(page, q: queue.Queue, timeout: int = 300) -> bool:
         return True
 
     # We're on a login page - wait for user to manually log in
-    _emit(q, stage="login", pct=0, 
-          detail="Please log in to Amazon Seller Central in the browser window...", 
+    _emit(q, stage="login", pct=0,
+          detail="Please log in to Amazon Seller Central in the browser window...",
           done=False, needs_login=True)
 
     start_time = time.time()
@@ -300,7 +351,7 @@ def _wait_for_login(page, q: queue.Queue, timeout: int = 300) -> bool:
         time.sleep(2)
         try:
             if _is_logged_in(page):
-                _emit(q, stage="login", pct=5, 
+                _emit(q, stage="login", pct=5,
                       detail="Login successful! Proceeding...", done=False)
                 return True
             # Also check if URL changed to orders page
@@ -309,7 +360,7 @@ def _wait_for_login(page, q: queue.Queue, timeout: int = 300) -> bool:
                     return True
         except Exception:
             pass
-            
+
     return False
 
 
@@ -352,26 +403,27 @@ def _navigate_to_unshipped(page, q: queue.Queue) -> bool:
         log.error("Failed to navigate to unshipped: %s", e)
         return False
 
+
 def _extract_ship_day(ship_text: str) -> str | None:
     # Strategy 1: Look for "Ship by" followed by a day abbreviation
     m = re.search(
-    r'Ship\s*by[^:]*:\s*(Mon|Tue|Wed|Thu|Fri|Sat|Sun)',
-    ship_text, re.IGNORECASE
-            )
+        r'Ship\s*by[^:]*:\s*(Mon|Tue|Wed|Thu|Fri|Sat|Sun)',
+        ship_text, re.IGNORECASE
+    )
     if m:
         raw = m.group(1).strip().capitalize()
         for abbrev in DAY_ABBREVS:
             if raw.startswith(abbrev):
                 return abbrev
 
-# Strategy 2: Parse date like "1 Jul 2026" or "1 Jul, 2026" and get weekday
+    # Strategy 2: Parse date like "1 Jul 2026" or "1 Jul, 2026" and get weekday
     date_m = re.search(r'(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[,.]?\s*(\d{4})', ship_text, re.IGNORECASE)
     if date_m:
         try:
             from datetime import datetime
             date_str = f"{date_m.group(1)} {date_m.group(2)[:3]} {date_m.group(3)}"
             dt = datetime.strptime(date_str, "%d %b %Y")
-            day_name = dt.strftime("%a") # Mon, Tue, Wed, ...
+            day_name = dt.strftime("%a")  # Mon, Tue, Wed, ...
             return day_name
         except Exception:
             pass
@@ -385,27 +437,28 @@ def _extract_ship_day(ship_text: str) -> str | None:
                 return abbrev
     return None
 
+
 def _scrape_order_list(page, ship_day: str, q: queue.Queue) -> list[dict]:
     """Scrape all orders from the unshipped orders page and filter by ship day.
     
     Returns list of dicts: {order_id, order_id_4, ship_day, items: [{title, variant, order_item_id}]}
     """
     orders = []
-    
+
     _emit(q, stage="scan", pct=5, detail="Scanning unshipped orders...", done=False)
-    
+
     # Wait for the orders table to load
     try:
         page.wait_for_selector(
             "a[href*='orders-v3/order/']",
             timeout=10000
         )
- 
+
     except Exception:
         pass
-            
+
     time.sleep(1)
-    
+
     # Strategy: Find all order rows by looking for order ID links
     # Amazon order IDs are in format: XXX-XXXXXXX-XXXXXXX
     order_links = page.locator("a[href*='orders-v3/order/']")
@@ -491,24 +544,26 @@ def _scrape_order_list(page, ship_day: str, q: queue.Queue) -> list[dict]:
     for i, o in enumerate(orders, 1):
         variants = ", ".join(it.get("variant", "?") for it in o.get("items", [])) or "?"
         log.info("  %d. %s  (ship: %s, variant: %s)",
-             i, o["order_id"], o.get("ship_day", "?"), variants)
+                 i, o["order_id"], o.get("ship_day", "?"), variants)
     log.info("=" * 60)
-        
-    _emit(q, stage="scan", pct=10, 
-          detail=f"Found {len(orders)} orders matching ship day '{ship_day}'", 
+
+    _emit(q, stage="scan", pct=10,
+          detail=f"Found {len(orders)} orders matching ship day '{ship_day}'",
           done=False)
-          
+
     return orders
+
+
 def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
     """Navigate to order detail page and extract:
-    - Ship-to name
-    - All order items with their orderItemId
-    - Ship-by date (for verification)
+- Ship-to name
+- All order items with their orderItemId
+- Ship-by date (for verification)
     
     Returns dict: {name, ship_day, items: [{title, variant, order_item_id}]}
     """
     detail_url = f"{SELLER_CENTRAL_URL}/orders-v3/order/{order_id}"
-    
+
     try:
         page.goto(detail_url, wait_until="domcontentloaded", timeout=20000)
         time.sleep(1)
@@ -519,9 +574,9 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
             time.sleep(1)
     except Exception:
         time.sleep(2)
-        
+
     time.sleep(2)
-    
+
     # Extract "Ship to" name
     ship_to_name = None
     try:
@@ -549,7 +604,7 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
                             break
     except Exception as e:
         log.warning("Could not extract Ship To name: %s", e)
-        
+
     # Fallback: try to find name directly
     if not ship_to_name:
         try:
@@ -563,7 +618,7 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
                 ship_to_name = name_el.first.inner_text().strip()
         except Exception:
             pass
-            
+
     # Another fallback: regex search in page content
     if not ship_to_name:
         try:
@@ -577,7 +632,7 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
                 ship_to_name = m.group(1).strip()
         except Exception:
             pass
-            
+
     if not ship_to_name:
         # Last resort: try the "Contact Buyer" name area
         try:
@@ -611,25 +666,25 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
         # Each item in "Order contents" section has product title and Order Item ID
         # Look for all product rows
         content = page.content()
-        
+
         # Find orderItemId values - they appear in links or data attributes
         # Pattern: orderItemId=XXXXXXXXXX
         item_id_pattern = re.compile(r"orderItemId[=:]\s*(\d{10,})")
         found_item_ids = list(set(item_id_pattern.findall(content)))
-        
+
         # Also look for "Order Item ID:" text patterns
         item_id_text_pattern = re.compile(r"Order\s*Item\s*ID:\s*(\d+)")
         found_item_ids.extend(item_id_text_pattern.findall(content))
-        
+
         log.info("Order %s: found item IDs: %s", order_id, found_item_ids)
-        
+
         # For each item, try to get its title/variant
         # Look for product title links on this page
         product_els = page.locator(
             "a[href*='catalog'], a[href*='sellercentral'][href*='product'], "
             "td.product-name-column a, a.product-title"
         )
-        
+
         titles_found = []
         for i in range(min(product_els.count(), 10)):
             try:
@@ -638,7 +693,7 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
                     titles_found.append(title)
             except Exception:
                 continue
-                
+
         # Also search for product titles via regex
         title_matches = re.findall(
             r"(?:PixLuv|PIXLUV)[^<]{20,200}?(?:photo|print|poster|frame)",
@@ -648,7 +703,7 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
             clean_t = re.sub(r"<[^>]+>", "", t).strip()
             if clean_t and clean_t not in titles_found:
                 titles_found.append(clean_t)
-                
+
         # Remove duplicates while preserving order
         seen = set()
         unique_titles = []
@@ -657,7 +712,7 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
             if t_key not in seen:
                 seen.add(t_key)
                 unique_titles.append(t)
-                
+
         # Match items with IDs
         # If we have same count, zip them; otherwise, create items with what we have
         if len(unique_titles) == len(found_item_ids):
@@ -674,7 +729,7 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
                 variant = _detect_variant_from_title(title)
                 # Try to find the closest orderItemId
                 item_id = None
-                
+
                 # Look for "Customisation Information" links which contain orderItemId
                 cust_links = page.locator(f"a[href*='orderItemId']")
                 for ci in range(cust_links.count()):
@@ -689,14 +744,14 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
                                     break
                     except Exception:
                         continue
-                        
+
                 if not item_id and found_item_ids:
                     # Use remaining IDs
                     used = {it.get("order_item_id") for it in items}
                     remaining = [x for x in found_item_ids if x not in used]
                     if remaining:
                         item_id = remaining[0]
-                        
+
                 items.append({
                     "title": title,
                     "variant": variant,
@@ -720,7 +775,7 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
             r'(?:Quantity|Qty)[^<]*?</(?:th|td)>[^<]*<(?:td|td)[^>]*>\s*(\d+)',
             page.content(), re.IGNORECASE | re.DOTALL
         )
-        
+
         # Fallback: look for Quantity column values in table rows
         if not qty_matches:
             rows = page.locator("table tr, div[class*='order-item']")
@@ -735,7 +790,7 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
                         qty_matches.append(qty_m.group(1))
                 except Exception:
                     continue
-                    
+
         # Assign quantities to items (in order)
         for idx, item in enumerate(items):
             if idx < len(qty_matches):
@@ -759,7 +814,7 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
             except Exception:
                 continue
         if show_more_btns.count() > 0:
-            time.sleep(1)  
+            time.sleep(1)
     except Exception:
         pass
 
@@ -802,19 +857,19 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
         page_text = page.inner_text("body")
         # Pattern: "SEND PHOTOS WITHIN 1 HOUR: <number>"
         wa_match = re.search(
-    r"(?:SEND\s+PHOTOS\s+WITHIN\s+1\s+HOUR|we\s+can\s+contact\s+you\s+easily)[:\s]*(\d{7,15})?",
-    page_text, re.IGNORECASE
-)
+            r"(?:SEND\s+PHOTOS\s+WITHIN\s+1\s+HOUR|we\s+can\s+contact\s+you\s+easily)[:\s]*(\d{7,15})?",
+            page_text, re.IGNORECASE
+        )
         if wa_match:
-            wa_number = wa_match.group(1).strip()
-            
+            wa_number = (wa_match.group(1) or "").strip()
+
             # Extract "Included Components:" value
             inc_match = re.search(
                 r"Included\s+Components?:\s*(.+?)(?:\n|SHARE|$)",
                 page_text, re.IGNORECASE
             )
             included_component = inc_match.group(1).strip() if inc_match else ""
-            
+
             whatsapp_info = {
                 "whatsapp_number": wa_number,
                 "included_component": included_component,
@@ -843,6 +898,8 @@ def _save_deferred_downloads(deferred: list) -> None:
         except Exception as ex:
             log.error("Background save failed for %s: %s", oid, ex)
     deferred.clear()
+
+
 def _download_zip_for_item(page, order_id: str, order_item_id: str,
                            dest_folder: Path, q: queue.Queue,
                            wait: bool = False,
@@ -854,14 +911,14 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
     if not order_item_id:
         log.warning("No order_item_id for order %s, cannot download", order_id)
         return False
-        
+
     # Construct the customisation URL
     cust_url = (
         f"{SELLER_CENTRAL_URL}/gestalt/fulfillment/index.html"
         f"?orderId={order_id}&orderItemId={order_item_id}"
         f"&marketplaceId=A21TJRUUN4KGV"  # Amazon.in marketplace ID
     )
-    
+
     try:
         page.goto(cust_url, wait_until="domcontentloaded", timeout=20000)
         time.sleep(1)
@@ -872,32 +929,30 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
             time.sleep(1)
     except Exception:
         time.sleep(2)
-        
-   
-    
+
     # Find and click the "Download zip file" button
     try:
         download_btn = page.locator(
             "button:has-text('Download zip'), a:has-text('Download zip'), "
             "input[value*='Download zip'], span:has-text('Download zip')"
         )
-        
+
         if download_btn.count() == 0:
             # Try broader selectors
             download_btn = page.locator(
                 "[data-action*='download'], .download-btn, "
                 "a[href*='download'], button[class*='download']"
             )
-            
+
         if download_btn.count() == 0:
-            log.warning("Download button not found for order %s item %s", 
+            log.warning("Download button not found for order %s item %s",
                         order_id, order_item_id)
             # Take a screenshot for debugging
             return False
-            
+
         # Ensure destination folder exists
         dest_folder.mkdir(parents=True, exist_ok=True)
-        
+
         # Set up download handling
 
         def _save_download(dl, folder, oid, oiid):
@@ -908,12 +963,10 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
             except Exception as ex:
                 log.error("Background save failed for %s: %s", oid, ex)
 
-
         with page.expect_download(timeout=30000) as download_info:
             download_btn.first.click()
-            
-        download = download_info.value
 
+        download = download_info.value
 
         if deferred is not None:
             deferred.append((download, dest_folder, order_id, order_item_id))
@@ -923,18 +976,18 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
             log.info("Download completed (sync) for order %s", order_id)
         else:
             save_thread = threading.Thread(
-            target=_save_download,
-                 args=(download, dest_folder, order_id, order_item_id),
-                  daemon=True
-    )
+                target=_save_download,
+                args=(download, dest_folder, order_id, order_item_id),
+                daemon=True
+            )
             save_thread.start()
             log.info("Download triggered for order %s, saving in background", order_id)
         return True
-        
+
     except Exception as e:
         log.error("Download failed for order %s item %s: %s",
                   order_id, order_item_id, e)
-                  
+
         # Fallback: try clicking any download-like element
         try:
             # Look for links with 'zip' in href
@@ -954,37 +1007,33 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
                     save_thread = threading.Thread(
                         target=_save_download,
                         args=(download, dest_folder, order_id, order_item_id),
-                     daemon=True
-        )
+                        daemon=True
+                    )
                     save_thread.start()
                     log.info("Fallback download triggered: %s", order_id)
 
-        
-
-
-            
                 return True
         except Exception as e2:
             log.error("Fallback download also failed: %s", e2)
-            
+
         return False
-        
+
+
 def _generate_report(base_folder: Path, results: list[dict], ship_day: str,
                      total_orders: int, downloaded: int, skipped: int, errors: int,
-                     elapsed: float,dup_warnings: list = None):
+                     elapsed: float, dup_warnings: list = None):
     """Generate a summary report file in the base folder. Overwrites each time."""
     from datetime import datetime
 
     if dup_warnings is None:
         dup_warnings = []
 
-
     report_path = base_folder / REPORT_FILENAME
 
-# Load previously processed order IDs from existing report
+    # Load previously processed order IDs from existing report
     previously_processed = _parse_report_order_ids(base_folder)
 
-# Add newly processed orders (downloaded or errored - not skipped-from-report ones)
+    # Add newly processed orders (downloaded or errored - not skipped-from-report ones)
     all_processed = set(previously_processed)
     for r in results:
         if r.get("status") != "skipped":
@@ -1014,7 +1063,7 @@ def _generate_report(base_folder: Path, results: list[dict], ship_day: str,
     lines.append(f"  ALL PROCESSED ORDERS ({len(all_processed)})")
     lines.append("-" * 70)
     for i, oid in enumerate(sorted(all_processed), 1):
-    # Find name and variant info from results
+        # Find name and variant info from results
         detail = ""
         for r in results:
             if r.get("order_id") == oid:
@@ -1030,7 +1079,6 @@ def _generate_report(base_folder: Path, results: list[dict], ship_day: str,
         lines.append("  (none)")
     lines.append("")
 
-
     # -- This run's newly processed orders --
     new_results = [r for r in results if r.get("status") != "skipped"]
     if new_results:
@@ -1044,8 +1092,6 @@ def _generate_report(base_folder: Path, results: list[dict], ship_day: str,
             status = r.get("status", "?")
             lines.append(f"  {i:3}. {oid} | {name} | {variants} | {status}")
         lines.append("")
-
-
 
     # Orders with multiple variants or quantity > 1
     multi_variant_orders = []
@@ -1093,7 +1139,7 @@ def _generate_report(base_folder: Path, results: list[dict], ship_day: str,
                     lines.append(f"        {oid}")
 
         lines.append("")
-# WhatsApp orders (folder-based, still useful info)
+    # WhatsApp orders (folder-based, still useful info)
     wa_folders = []
     wa_dir = base_folder / "WhatsApp"
     if wa_dir.exists():
@@ -1108,11 +1154,6 @@ def _generate_report(base_folder: Path, results: list[dict], ship_day: str,
         for i, fname in enumerate(wa_folders, 1):
             lines.append(f"  {i:3}. {fname}")
         lines.append("")
-
-
-
-
-
 
     # --- Scan order folders for issues (empty / multiple zips) ---
     empty_folders = []
@@ -1152,10 +1193,6 @@ def _generate_report(base_folder: Path, results: list[dict], ship_day: str,
                 lines.append(f"    • {fname} -> {count} zip files")
 
         lines.append("")
-
-
-
-
 
     lines.append("=" * 70)
     lines.append("  END OF REPORT")
@@ -1279,18 +1316,29 @@ def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
         wa_base = base_folder / "WhatsApp"
         wa_base.mkdir(parents=True, exist_ok=True)
 
-        # Folder name: name-orderID4-whatsappNumber-includedComponent
+        # Combine titles from detail page and order-list scan
+        all_titles = " ".join(it.get("title", "") for it in items + scan_items)
+
         safe_name = re.sub(r'[<>:"/\\|?*]', '', buyer_name).strip()
         safe_component = re.sub(r'[<>:"/\\|?*]', '', inc_component).strip()
+
+        # Extract photo count from title -> e.g. "90 Photos"
+        wa_photo_count = _extract_photo_count_from_title(all_titles)
+        wa_qty_label = ""
+        if wa_photo_count and wa_photo_count not in safe_component:
+            wa_qty_label = f"{wa_photo_count} Photos"
+
         wa_variant = next(
             (it.get("variant") for it in items if it.get("variant", "4x3") != "4x3"),
             None) or scan_variant
         if not wa_variant:
-            wa_variant = _detect_variant_from_title(
-                " ".join(it.get("title", "") for it in items + scan_items))
+            wa_variant = _detect_variant_from_title(all_titles)
         wa_suffix = wa_variant if wa_variant and wa_variant != "4x3" else ""
+
+        # Folder name: name-orderID4-whatsappNumber-includedComponent-90 Photos[-variant]
         wa_folder_name = "-".join(
-            p for p in (safe_name, order_id_4, wa_number, safe_component, wa_suffix) if p)
+            p for p in (safe_name, order_id_4, wa_number, safe_component, wa_qty_label, wa_suffix) if p
+        )
         wa_folder = wa_base / wa_folder_name
         wa_folder.mkdir(parents=True, exist_ok=True)
         out["downloaded"] += 1
@@ -1298,14 +1346,14 @@ def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
         results.append({
             "order_id": order_id,
             "name": buyer_name,
-            "variant": f"WhatsApp ({inc_component})",
+            "variant": f"WhatsApp ({wa_qty_label or inc_component})",
             "status": "whatsapp_created",
         })
         _emit(q, stage="process", pct=pct,
               detail=f"📱 WhatsApp order: created folder {wa_folder_name}",
               done=False,
               order={"order_id": order_id_4, "name": buyer_name,
-                     "variant": f"WA: {inc_component}", "status": "downloaded"})
+                     "variant": f"WA: {wa_qty_label or inc_component}", "status": "downloaded"})
 
         # Skip zip download for WhatsApp orders
         return out
@@ -1842,10 +1890,13 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
         log.exception("Amazon download failed")
         _emit(q, stage="error", pct=0, detail="", done=True,
               error=str(exc))
+
+
 @amazon_bp.route("/amazon-download/base-folder", methods=["GET"])
 def ad_get_base_folder():
     folder = get_setting(SETTING_BASE_FOLDER, "")
     return jsonify({"folder": folder})
+
 
 @amazon_bp.route("/amazon-download/base-folder", methods=["POST"])
 def ad_set_base_folder():
@@ -1862,7 +1913,7 @@ def ad_set_base_folder():
     set_setting(SETTING_BASE_FOLDER, str(p))
     log_activity("amazon_download", "set_base_folder", str(p))
     return jsonify({"status": "ok", "folder": str(p)})
-    
+
 
 @amazon_bp.route("/amazon-download/ship-folders", methods=["GET"])
 def ad_list_ship_folders():
@@ -1878,6 +1929,7 @@ def ad_list_ship_folders():
                             "order_count": order_count})
 
     return jsonify({"folders": folders})
+
 
 @amazon_bp.route("/amazon-download/browser-status", methods=["GET"])
 def ad_browser_status():
@@ -1898,7 +1950,8 @@ def ad_browser_status():
             })
         except Exception:
             return jsonify({"status": "error", "logged_in": False})
-            
+
+
 @amazon_bp.route("/amazon-download/launch-browser", methods=["POST"])
 def ad_launch_browser():
     """Launch the browser for manual login."""
@@ -1939,13 +1992,15 @@ def ad_launch_browser():
         return jsonify({"status": "ok", "message": "Browser launched. Please log in if needed."})
     except Exception as e:
         return jsonify({"error": f"Failed to launch browser: {e}"}), 500
-        
+
+
 @amazon_bp.route("/amazon-download/close-browser", methods=["POST"])
 def ad_close_browser():
     """Close the browser."""
     _close_browser()
     return jsonify({"ok": True})
-    
+
+
 @amazon_bp.route("/amazon-download/start", methods=["POST"])
 def ad_start():
     """Start the order download process.
@@ -1954,16 +2009,15 @@ def ad_start():
     """
     data = request.get_json(silent=True) or {}
     ship_day = data.get("ship_day", "").strip()
-    
+
     if not ship_day or ship_day not in DAY_ABBREVS:
         return jsonify({
             "error": f"ship_day must be one of: {', '.join(DAY_ABBREVS.keys())}"
         }), 400
-        
+
     base_folder = get_setting(SETTING_BASE_FOLDER, "")
     if not base_folder or not Path(base_folder).is_dir():
         return jsonify({"error": "Base folder not set or not found."}), 400
-
 
     # base_folder = get_setting(SETTING_BASE_FOLDER, "")
     # if not base_folder or not Path(base_folder).is_dir():
@@ -1987,14 +2041,11 @@ def ad_start():
         target=_run_download, args=(str(target), ship_day, task_id), daemon=True,
     )
 
-
-
-
- 
     thread.start()
-    
+
     return jsonify({"task_id": task_id, "ship_day": ship_day, "ship_folder": str(target)})
-    
+
+
 @amazon_bp.route("/amazon-download/progress/<task_id>")
 def ad_progress(task_id: str):
     """SSE stream for download progress."""
@@ -2013,10 +2064,11 @@ def ad_progress(task_id: str):
             if msg.get("done"):
                 _del_q(task_id)
                 break
-                
+
     return Response(generate(), mimetype="text/event-stream",
                     headers={"Cache-Control": "no-cache",
                              "X-Accel-Buffering": "no"})
+
 
 @amazon_bp.route("/amazon-download/stop/<task_id>", methods=["POST"])
 def ad_stop(task_id: str):
@@ -2026,7 +2078,8 @@ def ad_stop(task_id: str):
             _stop_flags[task_id] = True
             return jsonify({"ok": True, "message": "Stop signal sent."})
         return jsonify({"error": "Task not found."}), 404
-        
+
+
 WA_BROWSER_DATA_DIR = Path(__file__).parent / ".whatsapp_browser_data"
 
 WA_DOWNLOADS_DIR = Path(__file__).parent / ".wa_downloads"
@@ -2036,9 +2089,11 @@ _wa_playwright = None
 _wa_context = None
 _wa_lock = threading.Lock()
 
+
 def _ensure_wa_dir():
     WA_BROWSER_DATA_DIR.mkdir(parents=True, exist_ok=True)
     WA_DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
 
 def _close_wa_browser():
     global _wa_playwright, _wa_context
@@ -2056,6 +2111,7 @@ def _close_wa_browser():
                 pass
             _wa_playwright = None
 
+
 @amazon_bp.route("/amazon-download/wa-launch", methods=["POST"])
 def ad_wa_launch():
     """Launch WhatsApp Web browser for QR login."""
@@ -2063,7 +2119,7 @@ def ad_wa_launch():
         _close_wa_browser()
 
         from playwright.sync_api import sync_playwright
-        
+
         _ensure_wa_dir()
         pw = sync_playwright().start()
         context = pw.chromium.launch_persistent_context(
@@ -2097,6 +2153,7 @@ def ad_wa_launch():
     except Exception as e:
         return jsonify({"error": f"Failed: {e}"}), 500
 
+
 @amazon_bp.route("/amazon-download/wa-status", methods=["GET"])
 def ad_wa_status():
     """Check if WhatsApp Web browser is running."""
@@ -2109,6 +2166,7 @@ def ad_wa_status():
                 pass
         return jsonify({"running": False})
 
+
 @amazon_bp.route("/amazon-download/wa-group", methods=["POST"])
 def ad_wa_set_group():
     """Save the WhatsApp group name."""
@@ -2116,20 +2174,24 @@ def ad_wa_set_group():
     group = (data.get("group_name") or "").strip()
     if not group:
         return jsonify({"error": "Group name required."}), 400
-    
+
     set_setting(SETTING_WA_GROUP, group)
     return jsonify({"status": "ok", "group": group})
+
 
 @amazon_bp.route("/amazon-download/wa-group", methods=["GET"])
 def ad_wa_get_group():
     """Get saved WhatsApp group name."""
     group = get_setting(SETTING_WA_GROUP, "")
     return jsonify({"group_name": group})
+
+
 @amazon_bp.route("/amazon-download/wa-base-folder", methods=["GET"])
 def ad_wa_get_base_folder():
     """Get saved WhatsApp sync base folder."""
     folder = get_setting(SETTING_WA_BASE_FOLDER, "")
     return jsonify({"folder": folder})
+
 
 @amazon_bp.route("/amazon-download/wa-base-folder", methods=["POST"])
 def ad_wa_set_base_folder():
@@ -2146,6 +2208,8 @@ def ad_wa_set_base_folder():
             return jsonify({"error": f"Folder not found and could not create: {folder}"}), 400
     set_setting(SETTING_WA_BASE_FOLDER, str(p))
     return jsonify({"status": "ok", "folder": str(p)})
+
+
 @amazon_bp.route("/amazon-download/wa-sync", methods=["POST"])
 def ad_wa_sync():
     """Start syncing WhatsApp media to order folders."""
@@ -2164,8 +2228,9 @@ def ad_wa_sync():
         target=_run_wa_sync, args=(base_folder, group_name, task_id), daemon=True
     )
     thread.start()
-    
+
     return jsonify({"task_id": task_id, "group": group_name})
+
 
 @amazon_bp.route("/amazon-download/wa-progress/<task_id>")
 def ad_wa_progress(task_id: str):
@@ -2185,10 +2250,11 @@ def ad_wa_progress(task_id: str):
             if msg.get("done"):
                 _del_q(task_id)
                 break
-                
+
     return Response(generate(), mimetype="text/event-stream",
                     headers={"Cache-Control": "no-cache",
                              "X-Accel-Buffering": "no"})
+
 
 def _run_wa_sync(base_folder_path: str, group_name: str, task_id: str):
     """Worker thread: scan WhatsApp group and download media to order folders."""
@@ -2234,7 +2300,7 @@ def _run_wa_sync(base_folder_path: str, group_name: str, task_id: str):
         with _wa_lock:
             _wa_playwright = pw
             _wa_context = context
-            
+
         pages = context.pages
         page = pages[0] if pages else context.new_page()
 
@@ -2275,7 +2341,7 @@ def _run_wa_sync(base_folder_path: str, group_name: str, task_id: str):
         _emit(q, stage="scan", pct=10, detail="Scanning messages for order IDs...", done=False)
 
         # Scan messages and build order-media map
-        _wa_scroll_to_load_all(page,q)
+        _wa_scroll_to_load_all(page, q)
         order_media_map = _wa_scan_messages(page, q)
 
         if not order_media_map:
@@ -2308,16 +2374,16 @@ def _run_wa_sync(base_folder_path: str, group_name: str, task_id: str):
                 log.warning("  No folder found for order ID -%s", oid4)
 
                 not_found += 1
-              
+
                 continue
 
             matched += 1
             pct = 20 + int((order_idx / total_orders) * 70)
             _emit(q, stage="download", pct=pct,
-              detail=f"Downloading order {oid4} ({order_idx}/{total_orders}) -> {target_folder.name}",
-              done=False)
+                  detail=f"Downloading order {oid4} ({order_idx}/{total_orders}) -> {target_folder.name}",
+                  done=False)
 
-        # Use "Download all" context menu on the media group
+            # Use "Download all" context menu on the media group
             success = _wa_download_all_for_order(page, media_elements, target_folder)
             if success:
                 downloaded += 1
@@ -2327,17 +2393,17 @@ def _run_wa_sync(base_folder_path: str, group_name: str, task_id: str):
 
         elapsed = round(time.perf_counter() - t0, 1)
         _emit(q, stage="done", pct=100, done=True,
-          detail=f"Done! {downloaded}/{matched} orders downloaded in {elapsed}s",
-          result={
-              "downloaded": downloaded,
-              "matched": matched,
-              "not_found": not_found,
-              "total_orders": total_orders,
-              "elapsed": elapsed,
-          })
+              detail=f"Done! {downloaded}/{matched} orders downloaded in {elapsed}s",
+              result={
+                  "downloaded": downloaded,
+                  "matched": matched,
+                  "not_found": not_found,
+                  "total_orders": total_orders,
+                  "elapsed": elapsed,
+              })
 
         log.info("WA SYNC DONE: %d downloaded, %d orders matched, %d not found [%.1fs]",
-             downloaded, matched, not_found, elapsed)
+                 downloaded, matched, not_found, elapsed)
 
     except Exception as exc:
         log.exception("WhatsApp sync failed")
@@ -2366,11 +2432,13 @@ def _wa_open_group(page, group_name: str) -> bool:
             time.sleep(2)
             log.info("Opened first chat title in list")
             return True
-            
+
         return False
     except Exception as e:
         log.error("Failed to open first chat: %s", e)
         return False
+
+
 def _wa_scroll_to_load_all(page, q: queue.Queue):
     """Scroll the chat upward to load older messages into the DOM.
     Stops when no new messages appear after scrolling.
@@ -2401,7 +2469,7 @@ def _wa_scroll_to_load_all(page, q: queue.Queue):
             log.info("Scroll done: no new messages after %d scrolls (%d messages total)", attempt, msg_count)
             break
         prev_count = msg_count
-        
+
         scroll_container.first.evaluate("el => el.scrollTop = 0")
         time.sleep(1.5)
 
@@ -2425,7 +2493,7 @@ def _wa_scan_messages(page, q: queue.Queue) -> dict:
 
         if messages.count() == 0:
             messages = page.locator("div.message-in, div.message-out")
-            
+
         if messages.count() == 0:
             messages = page.locator("div[role='row']")
 
@@ -2521,8 +2589,6 @@ def _wa_scan_messages(page, q: queue.Queue) -> dict:
     return order_media_map
 
 
-
-
 def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) -> bool:
     """Download all media for an order using WhatsApp's 'Download all' context menu.
 
@@ -2561,12 +2627,12 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
             img_el.first.click()
             time.sleep(1.5)
 
-        # Navigate through all images using Right arrow to load them
-        # Press Right until we loop back or hit the end
+            # Navigate through all images using Right arrow to load them
+            # Press Right until we loop back or hit the end
             prev_src = ""
             max_nav = 200  # Safety limit
             for nav_i in range(max_nav):
-            # Get current image src to detect when we've looped
+                # Get current image src to detect when we've looped
                 try:
                     current_img = page.locator("img[src^='blob:'], img[src^='https://']")
                     current_src = ""
@@ -2581,7 +2647,7 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
                 page.keyboard.press("ArrowRight")
                 time.sleep(0.3)
 
-            # Check if we've looped back to first image (same src as start)
+                # Check if we've looped back to first image (same src as start)
                 if nav_i > 0 and current_src == prev_src:
                     break
                 if nav_i == 0:
@@ -2590,21 +2656,19 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
                     break
                 prev_src = current_src
 
-        # Close the lightbox
+            # Close the lightbox
             page.keyboard.press("Escape")
             time.sleep(0.8)
 
-        # Now scroll message back into view (lightbox may have shifted focus)
+            # Now scroll message back into view (lightbox may have shifted focus)
             msg_el.scroll_into_view_if_needed()
             time.sleep(0.5)
 
-      
         img_el = msg_el.locator("img")
         if img_el.count() > 0:
-            img_el.first.click(button="right")  
+            img_el.first.click(button="right")
 
         else:
-            # 
             msg_el.click(button="right")
 
         time.sleep(1)
@@ -2621,7 +2685,7 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
             if dl_btn.count() > 0:
                 log.info("    Found 'Download all' via get_by_text (%d matches)", dl_btn.count())
                 # Collect downloads triggered by clicking "Download all"
-                
+
                 dl_btn.first.click()
                 clicked = True
         except Exception as e:
@@ -2632,7 +2696,7 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
             try:
                 dl_btn = page.locator("li >> text=Download all")
                 if dl_btn.count() > 0:
-                   
+
                     dl_btn.first.click()
                     clicked = True
                     log.info("    Found 'Download all' via li>>text selector")
@@ -2644,7 +2708,7 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
                 # Last resort: look for any element with "Download" text
                 dl_btn = page.get_by_text("Download", exact=True)
                 if dl_btn.count() > 0:
-                   
+
                     dl_btn.first.click()
                     clicked = True
                     log.info("    Found 'Download' via get_by_text")
@@ -2678,10 +2742,8 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
             current_files = {f.name for f in downloads_folder.iterdir() if f.is_file()}
             new_files = current_files - before_files
 
-
-
             if len(new_files) > 0 and len(new_files) == prev_new_count:
-            # Check file sizes are stable (not still writing)
+                # Check file sizes are stable (not still writing)
                 sizes_stable = True
                 for fname in new_files:
                     fpath = downloads_folder / fname
@@ -2706,7 +2768,7 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
             prev_new_count = len(new_files)
             time.sleep(1)
 
-    # Collect ALL new files (WhatsApp uses UUID names with no extension)
+        # Collect ALL new files (WhatsApp uses UUID names with no extension)
         current_files = {f.name for f in downloads_folder.iterdir() if f.is_file()}
         new_files_list = list(current_files - before_files)
 
@@ -2716,23 +2778,23 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
 
         log.info("    Found %d new file(s) in downloads: %s", len(new_files_list), new_files_list)
 
-    # Process each new file - it's likely a ZIP (WhatsApp "Download all" creates a zip)
+        # Process each new file - it's likely a ZIP (WhatsApp "Download all" creates a zip)
         extracted = 0
         for fname in new_files_list:
             src = downloads_folder / fname
             try:
-            # Try to extract as ZIP first
+                # Try to extract as ZIP first
                 if zipfile.is_zipfile(str(src)):
                     log.info("    Extracting ZIP: %s", fname)
                     with zipfile.ZipFile(str(src), 'r') as zf:
                         zf.extractall(str(target_folder))
                         extracted += len(zf.namelist())
-                # Remove the zip after extraction
+                    # Remove the zip after extraction
                     src.unlink()
                     log.info("    Extracted %d files from ZIP -> %s", extracted, target_folder.name)
                 else:
-                # Not a zip - move as-is (might be a single image)
-                # Try to detect file type and add extension
+                    # Not a zip - move as-is (might be a single image)
+                    # Try to detect file type and add extension
                     ext = ""
                     with open(str(src), 'rb') as f:
                         header = f.read(8)
@@ -2756,7 +2818,6 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
         log.info("    Total %d files extracted/moved -> %s", extracted, target_folder.name)
         time.sleep(1)
         return extracted > 0
-          
 
     except Exception as e:
         log.warning("    Download all failed for index %d: %s", idx, e)
@@ -2766,6 +2827,8 @@ def _wa_download_all_for_order(page, media_elements: list, target_folder: Path) 
         except Exception:
             pass
         return False
+
+
 def _find_folder_for_order(base_folder: Path, order_id_4: str) -> Path | None:
     """Find the folder in base_folder that matches the given 4-digit order ID."""
     tag = f"-{order_id_4}"
@@ -2784,4 +2847,3 @@ def _find_folder_for_order(base_folder: Path, order_id_4: str) -> Path | None:
                 return d
 
     return None
-            

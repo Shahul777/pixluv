@@ -12,7 +12,7 @@ from db import get_setting, set_setting
 flipkart_bp = Blueprint("flipkart_orders", __name__)
 
 SETTING_BASE_FOLDER = "flipkart_orders_base_folder"
-REPORT_FILENAME = "FlipkartReport.txt"
+REPORT_FILENAME = "Flipkart_Orders_Report.txt"
 # Number of leading words kept from the CSV "Product" column
 PRODUCT_WORD_COUNT = 3
 
@@ -65,7 +65,7 @@ def _find_product_column(fieldnames) -> str | None:
 
 
 def read_report_entries(base_folder) -> list:
-    """Parse FlipkartReport.txt into structured entries.
+    """Parse Flipkart_Orders_Report.txtinto structured entries.
 
     Handles both the legacy 4-field layout
        OrderID | BuyerName | Quantity | ProcessedDate
@@ -113,13 +113,13 @@ def read_report_entries(base_folder) -> list:
 
 
 def _parse_report(base_folder: Path) -> set:
-    """Return the set of order IDs already recorded in FlipkartReport.txt."""
+    """Return the set of order IDs already recorded in Flipkart_Orders_Report.txt."""
     return {e["order_id"] for e in read_report_entries(base_folder)
             if e["order_id"].upper().startswith("OD")}
 
 
 def _append_report(base_folder: Path, entries: list):
-    """Append processed order entries to FlipkartReport.txt."""
+    """Append processed order entries to Flipkart_Orders_Report.txt."""
     report_path = base_folder / REPORT_FILENAME
     is_new = not report_path.exists() or report_path.stat().st_size == 0
     with open(report_path, "a", encoding="utf-8") as f:

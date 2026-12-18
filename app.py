@@ -633,7 +633,7 @@ def _number_shipping_labels(output_folder: Path,
         
         
 
-    report_path = label_dir / "label_report.txt"
+    report_path = label_dir / "amazon_label_report.txt"
     report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
 
     return {
@@ -642,7 +642,7 @@ def _number_shipping_labels(output_folder: Path,
         "missed": len(missed_oids),
         "excess": len(excess_oids),
         "unreadable": len(unrecognised_labels),
-        "report": "label_report.txt",
+        "report": "amazon_label_report.txt",
     }
     
 _FK_ORDER_RE = re.compile(r"OD\d{4}(\d{4})\d+")
@@ -1021,7 +1021,7 @@ def _combine_groups(groups: list[tuple[str, list[str]]], label_dir: Path,
 
     if failing_group is not None:
         pdf_combine_worker.merge_files([], str(label_dir / failing_group))
-def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
+def _run_module1(folder_path: str, task_id: str, run_wetransfer: bool = False):
     q = _get_progress_queue(task_id)
     if q is None:
         return
@@ -1035,22 +1035,24 @@ def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
                   error=f"Folder not found: {folder_path}")
             return
 
+        label_dir = folder / "label"
+        required_labels = (
+            label_dir / "optimized_shipping_labels.pdf",
+            label_dir / "flipkart_shipping_labels.pdf",
+        )
+        if not label_dir.is_dir() or not any(p.is_file() for p in required_labels):
+            _emit(q, stage="error", pct=0, detail="", done=True,
+                  error="Not able to run due to missing LABEL PDFs for stamping")
+            return
+
         _emit(q, stage="cleanup", pct=0,
               detail="Deleting old combined PDFs and ZIP files...")
-
-        # for f in folder.iterdir():
-        #     if not f.is_file():
-        #         continue
-        #     if f.suffix.lower() == ".pdf" and _is_combined(f.stem):
-        #         f.unlink()
-
-        label_dir = folder / "label"
 
         for d in (folder, label_dir):
             if not d.is_dir():
                 continue
             for f in d.iterdir():
-                if f.is_file()  and f.suffix.lower() == ".pdf" and (_is_combined(f.stem) or wetransfer_upload.SPLIT_RE.match(f.name)):
+                if f.is_file() and f.suffix.lower() == ".pdf" and (_is_combined(f.stem) or wetransfer_upload.SPLIT_RE.match(f.name)):
                     f.unlink()
 
         _emit(q, stage="cleanup", pct=5, detail="Old files cleaned up.")
@@ -1092,12 +1094,12 @@ def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
             prefix = f"{idx:02d}_"
             all_ids = list(dict.fromkeys(extract_all_four_digit_ids(fname)))
             sorted_list.append({
-            "original": fname,
-            "new_name": f"{prefix}{fname}",
-            "four_digit_id": all_ids[0] if all_ids else None,
-            "four_digit_ids": all_ids,
-            "variant": detect_variant(fname),
-        })
+                "original": fname,
+                "new_name": f"{prefix}{fname}",
+                "four_digit_id": all_ids[0] if all_ids else None,
+                "four_digit_ids": all_ids,
+                "variant": detect_variant(fname),
+            })
 
         _emit(q, stage="sort", pct=15,
               detail=f"Sorted {len(sorted_list)} PDFs.")
@@ -1135,7 +1137,6 @@ def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
             _emit(q, stage="index", pct=40,
                   detail="Index step skipped (error).")
 
-        # --- Stage: number shipping labels ----------------------------------
         _emit(q, stage="labels", pct=40,
               detail="Looking for shipping labels...")
         try:
@@ -1155,41 +1156,28 @@ def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
             label_result = None
             _emit(q, stage="labels", pct=45,
                   detail="Labels step skipped (error).")
-            
 
-
-
-
-
-
-        # --- Stage: number Flipkart shipping labels ---
         try:
             fk_label_result = _number_flipkart_labels(folder, oid_to_serial, q, sorted_list)
             if fk_label_result:
                 _emit(q, stage="labels", pct=48,
-                  detail=f"Created {fk_label_result['filename']} - "
-                         f"matched: {fk_label_result['matched']}, "
-                         f"missed: {fk_label_result['missed']}, "
-                         f"excess: {fk_label_result['excess']}")
+                      detail=f"Created {fk_label_result['filename']} - "
+                             f"matched: {fk_label_result['matched']}, "
+                             f"missed: {fk_label_result['missed']}, "
+                             f"excess: {fk_label_result['excess']}")
             else:
                 _emit(q, stage="labels", pct=48,
-                  detail="No Flipkart shipping labels found."
-                         if not label_result else
-                         f"Amazon labels done. No Flipkart labels.")
+                      detail="No Flipkart shipping labels found."
+                             if not label_result else
+                             "Amazon labels done. No Flipkart labels.")
         except Exception as exc:
             _m1_log.warning("Flipkart labels stage failed, skipping: %s", exc)
             _emit(q, stage="labels", pct=48,
-              detail="Flipkart labels step skipped (error).")
+                  detail="Flipkart labels step skipped (error).")
+
         _emit(q, stage="combine", pct=48,
               detail="Combining PDFs (lossless)...")
 
-
-
-
-
-
-        # 1st combined PDF: every variant except 4x6 (sorted order kept);
-        # 2nd combined PDF: 4x6 orders only. Indexing above is unchanged.
         main_items = [item for item in sorted_list if item["variant"] != "4x6"]
         items_4x6 = [item for item in sorted_list if item["variant"] == "4x6"]
         non_4x3_count = sum(1 for item in main_items if item["variant"] != "4x3")
@@ -1198,10 +1186,7 @@ def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
         combined_name_4x6 = (f"{len(items_4x6)}-combined-4x6.pdf"
                              if items_4x6 else "")
 
-
         label_dir.mkdir(exist_ok=True)
-
-
 
         done_count = 0
         for out_name, group_items in ((combined_name, main_items),
@@ -1229,68 +1214,12 @@ def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
             combined_doc.save(str(label_dir / out_name), deflate=False, garbage=0)
             combined_doc.close()
 
-
-
-
-
-
-
-    #     combined_name_4x6 = (f"{len(items_4x6)}-combined-4x6.pdf"
-    #                  if items_4x6 else "")
-
-    #     label_dir.mkdir(exist_ok=True)
-    #     _combine_groups(
-    #     [(combined_name,
-    #   [str(folder / item["new_name"]) for item in main_items]),
-    #  (combined_name_4x6,
-    #   [str(folder / item["new_name"]) for item in items_4x6])],
-    # label_dir, total, q, t0)
-
- 
-
         _emit(q, stage="combine", pct=80,
               detail="Created in label folder" + " and ".join(
                   n for n in (combined_name, combined_name_4x6) if n))
 
         _emit(q, stage="report", pct=85,
-              detail="Generating report.txt...")
-
-
-
-
-
-        
-
-        # non_4x3_count = sum(1 for item in sorted_list if item["variant"] != "4x3")
-        # combined_name = f"{total}-combined-{non_4x3_count}.pdf"
-        # combined_path = folder / combined_name
-        # combined_doc = fitz.open()
-
-        # for i, item in enumerate(sorted_list):
-        #     src_path = folder / item["new_name"]
-        #     if not src_path.exists():
-        #         continue
-        #     src_doc = fitz.open(str(src_path))
-        #     combined_doc.insert_pdf(src_doc)
-        #     src_doc.close()
-
-        #     done_count = i + 1
-        #     pct = 48 + int((done_count / total) * 32)
-        #     elapsed = time.perf_counter() - t0
-        #     rate = done_count / elapsed if elapsed > 0 else 1
-        #     remaining = (total - done_count) / rate if rate > 0 else 0
-        #     _emit(q, stage="combine", pct=pct,
-        #           detail=f"Combined {done_count}/{total} PDFs",
-        #           eta_sec=remaining)
-
-        # combined_doc.save(str(combined_path), deflate=False, garbage=0)
-        # combined_doc.close()
-
-        # _emit(q, stage="combine", pct=80,
-        #       detail=f"Created {combined_name}")
-
-        _emit(q, stage="report", pct=85,
-              detail="Generating report.txt...")
+              detail="Generating pdf output report.txt...")
         id_info: OrderedDict[str, dict] = OrderedDict()
         for item in sorted_list:
             ids = extract_all_four_digit_ids(item["new_name"])
@@ -1307,7 +1236,7 @@ def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
             c = info["count"]
             count_str = str(int(c)) if c == int(c) else f"{c:.1f}"
             report_lines.append(f"{oid}\t{info['variant']}\t{count_str}")
-        # Detect repeated order IDs (same 4-digit ID, different names)
+
         repeated_ids: dict[str, list[str]] = {}
         for oid, info in id_info.items():
             distinct_names = set()
@@ -1327,6 +1256,7 @@ def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
                 for fn in files:
                     repeated_section += f"    - {fn}\n"
             repeated_section += "\n"
+
         num_orders = len(id_info)
         total_boards = total
         boards_4x3 = sum(1 for item in sorted_list if item["variant"] == "4x3")
@@ -1334,28 +1264,25 @@ def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
         boards_3x3 = sum(1 for item in sorted_list if item["variant"] == "3x3")
         boards_4x6 = sum(1 for item in sorted_list if item["variant"] == "4x6")
         summary_header = (
-                    f"Orders: {num_orders}\n"
-                 f"Total Boards: {total_boards}\n"
-                    f"4x3 Boards: {boards_4x3}\n"
-                     f"3x2 Boards: {boards_3x2}\n"
-                        f"3x3 Boards: {boards_3x3}\n"
-                          f"4x6 Boards: {boards_4x6}\n"
-                    f"{'=' * 40}\n"
-                        )
-            
-            
+            f"Orders: {num_orders}\n"
+            f"Total Boards: {total_boards}\n"
+            f"4x3 Boards: {boards_4x3}\n"
+            f"3x2 Boards: {boards_3x2}\n"
+            f"3x3 Boards: {boards_3x3}\n"
+            f"4x6 Boards: {boards_4x6}\n"
+            f"{'=' * 40}\n"
+        )
 
-        report_path = folder / "report.txt"
+        report_path = folder / "pdf_output_report.txt"
         report_path.write_text(
-      summary_header + "Order ID\tVariant\tCount\n" + "\n".join(report_lines) + "\n" + repeated_section,
-    encoding="utf-8",
+            summary_header + "Order ID\tVariant\tCount\n" + "\n".join(report_lines) + "\n" + repeated_section,
+            encoding="utf-8",
         )
 
         _emit(q, stage="report", pct=98,
-             detail=f"report.txt written ({num_orders} orders, {total_boards} boards)")
+              detail=f"pdf output report.txt written ({num_orders} orders, {total_boards} boards)")
 
-        wetransfer_info:dict = {}
-
+        wetransfer_info: dict = {}
         if run_wetransfer:
             try:
                 wetransfer_info["wetransfer_task_id"] = wetransfer_upload.start_job(folder)
@@ -1369,20 +1296,19 @@ def _run_module1(folder_path: str, task_id: str,run_wetransfer : bool = False):
                   "sorted_list": sorted_list,
                   "combined_pdf": combined_name,
                   "combined_pdf_4x6": combined_name_4x6,
-                "unique_ids": num_orders,
-        "total_boards": total_boards,
-        "boards_4x3": boards_4x3,
-        "boards_3x2": boards_3x2,
-        "boards_3x3": boards_3x3,
-        "boards_4x6": boards_4x6,
+                  "unique_ids": num_orders,
+                  "total_boards": total_boards,
+                  "boards_4x3": boards_4x3,
+                  "boards_3x2": boards_3x2,
+                  "boards_3x3": boards_3x3,
+                  "boards_4x6": boards_4x6,
                   "elapsed": elapsed_total,
-                  **wetransfer_info
+                  **wetransfer_info,
               })
 
     except Exception as exc:
         _emit(q, stage="error", pct=0, detail="", done=True,
               error=str(exc))
-
 
 _preview_cache: dict[str, dict] = {}
 _preview_cache_lock = threading.Lock()
@@ -1858,7 +1784,8 @@ def module4_search():
 
     return jsonify({"search_id": search_id, "matches": results})
 
-
+from wholesome_report import wholesome_bp
+app.register_blueprint(wholesome_bp)
 # --- Register Polaroid bulk-processing blueprint ---
 from polaroid_tool import polaroid_bp        # noqa: E402
 app.register_blueprint(polaroid_bp)
@@ -1878,7 +1805,11 @@ app.register_blueprint(wetransfer_upload.wetransfer_bp)
 from whatsapp_flipkart import flipkart_whatsapp_bp
 app.register_blueprint(flipkart_whatsapp_bp)
 _M6_SETTING_BASE = "m6_base_folder"
+from flipkart_final_report import fk_final_report_bp
+app.register_blueprint(fk_final_report_bp)
 
+from reports_tool import reports_bp
+app.register_blueprint(reports_bp)
 # Regex to find Amazon-style order IDs like 407-6518891-4216357
 _AMAZON_ORDER_RE = re.compile(r"(\d{3})\s*[-—]\s*(\d{7})\s*[-—]\s*(\d{4})\d{3}")
 
@@ -2231,7 +2162,7 @@ def pdf_handler_merge():
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5200)
+    app.run(host="0.0.0.0", port=5200, threaded=True)
 
 
 

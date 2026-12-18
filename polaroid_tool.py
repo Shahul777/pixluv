@@ -974,7 +974,8 @@ def _is_image_file(p: Path) -> bool:
     return p.is_file() and p.suffix.lower() in _IMAGE_EXTS
 
 def _run_extract_images(ship_folder_path: str, task_id: str):
-    """Worker thread: clean up order folders, extract zips, OCR-filter, write report."""
+    """Worker thread: move WhatsApp folder contents to ship-3-3-image, then
+    clean up order folders, extract zips, OCR-filter, and write report."""
     q = _get_q(task_id)
     if q is None:
         return
@@ -988,15 +989,72 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                   error=f"Folder not found: {ship_folder_path}")
             return
 
+        # --- Stage: move WhatsApp contents before extracting ----------------
+        wa_moved = 0
+        wa_dirs = [
+            d for d in ship_folder.iterdir()
+            if d.is_dir() and d.name.lower() == "whatsapp"
+        ]
+        if wa_dirs:
+            wa_dest = ship_folder.parent / "ship-3-3-image"
+            wa_dest.mkdir(parents=True, exist_ok=True)
+            _emit(q, stage="whatsapp", pct=2,
+                  detail="Moving WhatsApp contents to ship-3-3-image...",
+                  done=False)
+
+            for wa_dir in wa_dirs:
+                move_failed = False
+                for item in sorted(wa_dir.iterdir(), key=lambda x: x.name.lower()):
+                    try:
+                        target = _unique_path(wa_dest / item.name, is_dir=item.is_dir())
+                        shutil.move(str(item), str(target))
+                        wa_moved += 1
+                        _log.info("Moved WhatsApp item: %s -> %s", item.name, target)
+                    except Exception as exc:
+                        move_failed = True
+                        _log.warning("Failed to move WhatsApp item %s: %s", item, exc)
+
+                # Delete the WhatsApp folder only after all items are moved out
+                if not move_failed and not any(wa_dir.iterdir()):
+                    try:
+                        wa_dir.rmdir()
+                        _log.info("Deleted WhatsApp folder: %s", wa_dir)
+                    except OSError as exc:
+                        _log.warning("Could not delete WhatsApp folder %s: %s", wa_dir, exc)
+                else:
+                    _log.warning(
+                        "Kept WhatsApp folder %s because some items could not be moved",
+                        wa_dir,
+                    )
+
         # --- Stage: scan ----------------------------------------------------
-        _emit(q, stage="scan", pct=0, detail="Scanning order folders...", done=False)
+        _emit(q, stage="scan", pct=4, detail="Scanning order folders...", done=False)
 
         order_dirs = []
         for d in sorted(ship_folder.iterdir(), key=lambda x: x.name.lower()):
-            if d.is_dir():
+            if d.is_dir() and d.name.lower() != "whatsapp":
                 order_dirs.append(d)
 
         if not order_dirs:
+            if wa_moved > 0:
+                elapsed = round(time.perf_counter() - t0, 1)
+                _emit(q, stage="done", pct=100, done=True,
+                      detail=f"Moved {wa_moved} WhatsApp item(s) to ship-3-3-image. No other order folders found.",
+                      result={
+                          "orders": [],
+                          "total_orders": 0,
+                          "total_images": 0,
+                          "zips_extracted": 0,
+                          "files_deleted": 0,
+                          "ocr_removed": 0,
+                          "non_multiple_9": [],
+                          "not_multiple_9_count": 0,
+                          "wa_moved": wa_moved,
+                          "report_path": "",
+                          "elapsed": elapsed,
+                      })
+                return
+
             _emit(q, stage="error", pct=0, detail="", done=True,
                   error="No order folders found inside the selected ship folder.")
             return
@@ -1020,8 +1078,6 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
             all_files = [f for f in order_dir.iterdir() if f.is_file()]
             zip_files = [f for f in all_files if f.suffix.lower() == ".zip"]
             image_files = [f for f in all_files if _is_image_file(f)]
-            other_files = [f for f in all_files 
-                           if not _is_image_file(f) and f.suffix.lower() != ".zip"]
 
             extracted_zip = False
             deleted_files: list[str] = []
@@ -1032,7 +1088,7 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                     for attempt in range(max_retries):
                         try:
                             with zipfile.ZipFile(str(zf_path), 'r') as zf:
-                    # Security: skip entries with path traversal
+                                # Security: skip entries with path traversal
                                 for info in zf.infolist():
                                     if info.is_dir():
                                         continue
@@ -1047,11 +1103,11 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                             break  # success, no retry needed
                         except Exception as exc:
                             _log.warning("Attempt %d/%d failed to extract %s: %s",
-                                attempt + 1, max_retries, zf_path, exc)
+                                         attempt + 1, max_retries, zf_path, exc)
                             if attempt < max_retries - 1:
                                 time.sleep(1)  # wait before retry (file lock release)
 
-        # Delete the zip after extraction (or failed attempts)
+                    # Delete the zip after extraction (or failed attempts)
                     try:
                         zf_path.unlink()
                         deleted_files.append(zf_path.name)
@@ -1067,7 +1123,7 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                         deleted_files.append(zf.name)
                     except OSError:
                         pass
-            
+
             # Delete all non-image files remaining in the folder
             for f in order_dir.iterdir():
                 if f.is_file() and not _is_image_file(f):
@@ -1090,10 +1146,8 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                         shutil.rmtree(str(d))
                     except OSError:
                         pass
-            
+
             # Count images after cleanup
-            
-                        # Count images after cleanup
             final_images = [f for f in order_dir.iterdir() if f.is_file() and _is_image_file(f)]
 
             results.append({
@@ -1163,7 +1217,6 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
             results[ri]["ocr_removed"] = removed_names
 
         # Recount final images for all orders
-                # Recount final images for all orders
         for res in results:
             order_dir = ship_folder / res["folder"]
             final_count = sum(1 for f in order_dir.iterdir()
@@ -1178,6 +1231,8 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
         report_lines.append(f"Ship Folder: {ship_folder.name}")
         report_lines.append(f"Date: {time.strftime('%Y-%m-%d %H:%M:%S')}")
         report_lines.append(f"Total Orders: {total}")
+        if wa_moved > 0:
+            report_lines.append(f"WhatsApp Items Moved to ship-3-3-image: {wa_moved}")
         report_lines.append("")
         report_lines.append(f"{'Order Folder':<45} {'Order ID':<12} {'Images':>8}")
         report_lines.append("-" * 70)
@@ -1194,34 +1249,33 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
 
         report_lines.append("")
 
-    # Orders whose photo count doesn't fill complete sets of 9
+        # Orders whose photo count doesn't fill complete sets of 9
         odd_counts = []
         for res in results:
             cnt = res["final_count"]
             if cnt % 9 != 0:
                 odd_counts.append({
-                "folder": res["folder"],
-                "order_id": res["order_id"],
-                "count": cnt,
-                "remainder": cnt % 9,
-                "short_by": 9 - (cnt % 9),
-            })
+                    "folder": res["folder"],
+                    "order_id": res["order_id"],
+                    "count": cnt,
+                    "remainder": cnt % 9,
+                    "short_by": 9 - (cnt % 9),
+                })
         if odd_counts:
             report_lines.append("⚠ PHOTO COUNT NOT A MULTIPLE OF 9:")
             report_lines.append("-" * 70)
             report_lines.append(
-            f"{'Order Folder':<45} {'Order ID':<12} {'Images':>7} {'Short By':>9}"
-        )
+                f"{'Order Folder':<45} {'Order ID':<12} {'Images':>7} {'Short By':>9}"
+            )
             for o in odd_counts:
                 report_lines.append(
-                f"{o['folder']:<45} {o['order_id']:<12} "
-                f"{o['count']:>7} {o['short_by']:>9}"
-            )
+                    f"{o['folder']:<45} {o['order_id']:<12} "
+                    f"{o['count']:>7} {o['short_by']:>9}"
+                )
             report_lines.append("-" * 70)
             report_lines.append(f"Orders needing attention: {len(odd_counts)}")
-        
             report_lines.append("")
-     
+
         oid_to_folders: dict[str, list[str]] = {}
         for res in results:
             oid = res["order_id"]
@@ -1242,11 +1296,7 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                 report_lines.append(f"  Order ID {oid}:")
                 for fn in folders:
                     report_lines.append(f"    - {fn}")
-            
-            
             report_lines.append("")
-            
-            
 
         # Details section
         has_details = any(r["extracted_zip"] or r["deleted"] or r["ocr_removed"]
@@ -1264,8 +1314,20 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                     if res["ocr_removed"]:
                         report_lines.append(f"    - OCR removed: {', '.join(res['ocr_removed'])}")
 
-        report_path = ship_folder / "report.txt"
+        report_path = ship_folder / "extract_image_report.txt"
         report_path.write_text("\n".join(report_lines), encoding="utf-8")
+
+
+
+        try:
+            from amazon_empty_report import is_amazon_image_folder, generate_amazon_empty_report
+            if is_amazon_image_folder(ship_folder):
+                generate_amazon_empty_report(
+                    ship_folder.parent,
+                    triggered_by=f"Extract Image ({ship_folder.name})",
+                )
+        except Exception as exc:
+            _log.warning("Could not update amazon_EmptyOrder.txt: %s", exc)
 
         # --- Stage: done ----------------------------------------------------
         elapsed = round(time.perf_counter() - t0, 1)
@@ -1277,6 +1339,7 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
         log_activity("polaroid", "extract_images", json.dumps({
             "ship_folder": ship_folder_path,
             "total_orders": total,
+            "wa_moved": wa_moved,
             "elapsed": elapsed,
         }))
 
@@ -1289,8 +1352,9 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                   "zips_extracted": orders_with_zip,
                   "files_deleted": total_deleted,
                   "ocr_removed": total_ocr_removed,
-                  "non_multiple_9" : odd_counts,
+                  "non_multiple_9": odd_counts,
                   "not_multiple_9_count": len(odd_counts),
+                  "wa_moved": wa_moved,
                   "report_path": str(report_path),
                   "elapsed": elapsed,
               })
@@ -1299,7 +1363,6 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
         _log.exception("Extract image failed")
         _emit(q, stage="error", pct=0, detail="", done=True,
               error=str(exc))
-
 
 @polaroid_bp.route("/polaroid/extract-start", methods=["POST"])
 def start_extract():
@@ -1483,7 +1546,7 @@ _RESET_FIXED_FOLDERS = ["3x2", "magnet", "ship-1-1-image",
                         "ship-3-3-image", "ship-4-6-image"]
 
 
-EMPTY_ORDER_FILENAME = "emptyOrder.txt"
+EMPTY_ORDER_FILENAME = "flipkart_EmptyOrder.txt"
 
 # OS junk files that don't count as order content
 _IGNORED_FILES = {"thumbs.db", "desktop.ini", ".ds_store"}
@@ -1529,8 +1592,8 @@ def _format_report_row(entry: dict) -> str:
 @polaroid_bp.route("/polaroid/filter-empty-orders", methods=["POST"])
 def filter_empty_orders():
     """Find empty order folders in the selected ship folder and write their
-    FlipkartReport.txt rows (matched by 4-digit order code + buyer name)
-    to emptyOrder.txt inside the ship folder."""
+    Flipkart_Orders_Report.txtrows (matched by 4-digit order code + buyer name)
+    to flipkart_EmptyOrder.txt inside the ship folder."""
     data = request.get_json(silent=True) or {}
     ship_folder = (data.get("ship_folder") or "").strip()
     if not ship_folder:
@@ -1836,7 +1899,7 @@ def _norm_name(value: str) -> str:
 
 
 def _flipkart_report_index(root: Path) -> dict:
-    """Build {4-digit-order-code: [report entries]} from FlipkartReport.txt.
+    """Build {4-digit-order-code: [report entries]} from Flipkart_Orders_Report.txt.
 
     Looks for the report inside the scanned folder first, then in its parent,
     so a ship-date subfolder of the Flipkart base folder still resolves.

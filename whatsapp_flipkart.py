@@ -36,10 +36,11 @@ BROWSER_DATA_DIR = Path(__file__).parent / ".whatsapp_browser_data"
 WA_JS_PATH = (Path(__file__).parent / "whatsapp-order-media-extension"
               / "lib" / "wppconnect-wa.js")
 CHAT_REPORT_FILENAME = "WhatsAppMediaReport.csv"
-# Unarchive a chat after its files were saved into the order folder.
-# Off while testing: matched chats are saved but stay archived (failed chats
-# are still marked unread).  Set to True to unarchive them again.
-UNARCHIVE_ON_SUCCESS = False
+# Unarchive a chat after its files were saved into the order folder successfully.
+UNARCHIVE_ON_SUCCESS = True
+# Sibling folder next to Base Folder for "Customised Premium 4x6" orders.
+PREMIUM_4X6_FOLDER_NAME = "ship-4-6-image"
+_PREMIUM_4X6_RE = re.compile(r"customi[sz]ed\s+premium\s+4\s*[x×]\s*6", re.I)
 # Screenshots of media-panel problems, to fix selectors after WhatsApp updates.
 UI_DEBUG_DIR = Path(__file__).parent / "whatsapp_debug"
 UI_DEBUG_MAX_PER_RUN = 15
@@ -52,8 +53,8 @@ DOWNLOAD_BATCH = 8          # files transferred from the page per round trip
 DOWNLOAD_CONCURRENCY = 4    # parallel WhatsApp downloads inside the page
 PANEL_COUNT_TIMEOUT_SEC = 3.0
 MAX_MEDIA_PER_CHAT = 1500
-OCR_MAX_WIDTH = 900         # screenshots are OCR'd at this width (fast + readable)
-OCR_TILE_HEIGHT = 2000      # very tall (scrolling) screenshots are OCR'd in tiles
+OCR_MAX_WIDTH = 900         # Pass 1 width (fast + readable)
+OCR_TILE_HEIGHT = 1200      # Tile tall phone screenshots so detector never crushes width
 OCR_WORKERS = max(4, min(6, (os.cpu_count() or 8) // 2))
 MAX_BROWSER_WORKERS = 3
 DEFAULT_BROWSER_WORKERS = 2
@@ -91,7 +92,7 @@ STATUS_JS = """() => {
 
 # Helper API installed into the page once WA-JS is ready (window.__fkwa).
 HELPER_JS = r"""() => {
-  if (window.__fkwa && window.__fkwa.v === 4) return true;
+  if (window.__fkwa && window.__fkwa.v === 8) return true;
   const WPP = window.WPP;
   const str = (v) => (typeof v === 'string' ? v : '');
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -128,15 +129,49 @@ HELPER_JS = r"""() => {
   }
 
   async function archivedModels() {
-    return withTimeout(WPP.chat.list({ onlyArchived: true, ignoreGroupMetadata: true }), 30000, 'Reading archived chats');
+    const byId = new Map();
+    const addModel = (c) => {
+      if (!c || !c.id) return;
+      const id = c.id._serialized || String(c.id);
+      if (!id || id === 'status@broadcast') return;
+      if (!(c.archive || c.isArchived)) return;
+      if (!byId.has(id)) byId.set(id, c);
+    };
+
+    // 1. Standard WA-JS archived list
+    try {
+      const list = await withTimeout(
+        WPP.chat.list({ onlyArchived: true, ignoreGroupMetadata: true }),
+        30000, 'Reading archived chats');
+      for (const c of list || []) addModel(c);
+    } catch (_) {}
+
+    // 2. Direct ChatStore scan (catches bottom/older archived chats or @lid entries omitted by list())
+    try {
+      const store = WPP.whatsapp && WPP.whatsapp.ChatStore;
+      const models = store && (
+        typeof store.getModelsArray === 'function' ? store.getModelsArray() : store._models
+      );
+      for (const c of models || []) addModel(c);
+    } catch (_) {}
+
+    // 3. Full chat list fallback filtered by archive flag
+    try {
+      const all = await withTimeout(
+        WPP.chat.list({ ignoreGroupMetadata: true }),
+        30000, 'Reading all chats');
+      for (const c of all || []) addModel(c);
+    } catch (_) {}
+
+    return [...byId.values()];
   }
 
   async function listArchived() {
-    const out = [];
+    const raw = [];
     for (const c of await archivedModels()) {
       const wid = c.id;
       const id = wid._serialized || String(wid);
-      out.push({
+      raw.push({
         id,
         t: Number(c.t) || 0,
         isGroup: !!c.isGroup || /@(g\.us|newsletter|broadcast)$/.test(id),
@@ -145,9 +180,154 @@ HELPER_JS = r"""() => {
         phone: await resolvePhone(wid),
       });
     }
-    // Oldest activity first = bottom of WhatsApp's archived list first.
+
+    // Deduplicate ghost @c.us + @lid pairs for the same 1-on-1 phone number
+    const byPhone = new Map();
+    const out = [];
+    for (const item of raw) {
+      const pDigits = String(item.phone || '').replace(/\D/g, '');
+      if (!item.isGroup && pDigits.length >= 8) {
+        const prev = byPhone.get(pDigits);
+        if (!prev) {
+          byPhone.set(pDigits, item);
+          out.push(item);
+        } else if (item.t > prev.t) {
+          Object.assign(prev, item);
+        }
+      } else {
+        out.push(item);
+      }
+    }
+
+    // Oldest activity first = very bottom of WhatsApp's archived list first.
     out.sort((a, b) => a.t - b.t);
     return out;
+  }
+
+  function phoneCandidates(raw) {
+    const d = String(raw || '').replace(/\D/g, '');
+    if (!d) return [];
+    const out = [];
+    const add = (v) => { if (v && !out.includes(v)) out.push(v); };
+    const d0 = d.replace(/^0+/, '');
+    if (d0.length === 10) {
+      add('91' + d0);
+      add(d0);
+    } else {
+      add(d0);
+      if (d !== d0) add(d);
+      if (d0.length === 12 && d0.startsWith('91')) add(d0.slice(2));
+    }
+    return out;
+  }
+
+  // Locate existing WhatsApp chats (inbox + archived, @c.us + @lid) for a list of phone numbers.
+  async function findChatsByPhones(phones) {
+    const result = {};
+    const unmatched = new Map();
+
+    const toChatObj = (c, fallbackPhone) => {
+      const wid = c.id;
+      const id = wid._serialized || String(wid);
+      return {
+        id,
+        t: Number(c.t) || 0,
+        isGroup: !!c.isGroup || /@(g\.us|newsletter|broadcast)$/.test(id),
+        title: str(c.formattedTitle) || str(c.name),
+        pushname: (c.contact && str(c.contact.pushname)) || '',
+        phone: fallbackPhone || (wid.server === 'c.us' ? wid.user : ''),
+      };
+    };
+
+    // Pass 1: Fast direct store lookup (@c.us and phone -> @lid mapping)
+    for (const raw of phones || []) {
+      if (raw in result) continue;
+      const cands = phoneCandidates(raw);
+      let found = null;
+      for (const cand of cands) {
+        try {
+          const c = WPP.chat.get(cand + '@c.us');
+          if (c && c.id) { found = toChatObj(c, cand); break; }
+        } catch (_) {}
+        try {
+          const e = await withTimeout(WPP.contact.getPnLidEntry(cand + '@c.us'), 3000, 'LID lookup');
+          if (e && e.lid) {
+            const lidStr = e.lid._serialized || String(e.lid);
+            const c = WPP.chat.get(lidStr);
+            if (c && c.id) { found = toChatObj(c, cand); break; }
+          }
+        } catch (_) {}
+      }
+      if (found) {
+        result[raw] = found;
+      } else {
+        result[raw] = null;
+        if (cands.length) unmatched.set(raw, cands);
+      }
+    }
+
+    if (!unmatched.size) return result;
+
+    // Pass 2: Scan all chats (inbox + archived) for any remaining unmatched phones
+    let allChats = [];
+    try {
+      allChats = await withTimeout(
+        WPP.chat.list({ ignoreGroupMetadata: true }), 30000, 'Listing all chats');
+    } catch (_) {
+      return result;
+    }
+
+    const exactIndex = new Map();
+    for (const [raw, cands] of unmatched.entries()) {
+      for (const cand of cands) {
+        if (!exactIndex.has(cand)) exactIndex.set(cand, []);
+        exactIndex.get(cand).push(raw);
+      }
+    }
+
+    const matchPhoneToChat = (phoneDigits, c) => {
+      if (!phoneDigits) return;
+      const tries = [phoneDigits];
+      if (phoneDigits.length === 12 && phoneDigits.startsWith('91')) tries.push(phoneDigits.slice(2));
+      if (phoneDigits.length === 10) tries.push('91' + phoneDigits);
+      for (const k of tries) {
+        const raws = exactIndex.get(k);
+        if (!raws) continue;
+        for (const raw of raws) {
+          if (!result[raw]) {
+            result[raw] = toChatObj(c, phoneDigits);
+            unmatched.delete(raw);
+          }
+        }
+      }
+    };
+
+    const lidChats = [];
+    for (const c of allChats) {
+      const wid = c && c.id;
+      if (!wid) continue;
+      const idStr = wid._serialized || String(wid);
+      if (c.isGroup || /@(g\.us|newsletter|broadcast)$/.test(idStr)) continue;
+      if (wid.server === 'c.us') {
+        matchPhoneToChat(wid.user, c);
+      } else if (typeof wid.isLid === 'function' && wid.isLid()) {
+        lidChats.push(c);
+      }
+    }
+
+    if (unmatched.size && lidChats.length) {
+      let idx = 0;
+      const worker = async () => {
+        while (idx < lidChats.length && unmatched.size) {
+          const c = lidChats[idx++];
+          const pn = await resolvePhone(c.id);
+          if (pn) matchPhoneToChat(String(pn).replace(/\D/g, ''), c);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(12, lidChats.length) }, worker));
+    }
+
+    return result;
   }
 
   async function messages(chatId, media) {
@@ -357,17 +537,114 @@ function activeId() {
     try { await withTimeout(WPP.chat.closeChat(chatId), 10000, 'Closing the chat'); } catch (_) {}
   }
 
-  async function unarchive(chatId) {
-    await close(chatId);
-    await withTimeout(WPP.chat.unarchive(chatId), 20000, 'Unarchive');
-    await sleep(300);
-    const c = WPP.chat.get(chatId);
-    return !(c && c.archive);
+  async function findChatModel(chatId, phone) {
+    const ids = await chatIds(chatId);
+    const pCands = new Set(phoneCandidates(phone));
+    let fallback = null;
+    for (const id of ids) {
+      try {
+        const c = WPP.chat.get(id);
+        if (c && c.id) {
+          if (c.archive) return c;
+          if (!fallback) fallback = c;
+        }
+      } catch (_) {}
+    }
+    for (const p of pCands) {
+      try {
+        const c = WPP.chat.get(p + '@c.us');
+        if (c && c.id) {
+          if (c.archive) return c;
+          if (!fallback) fallback = c;
+        }
+      } catch (_) {}
+    }
+    // Scan archived chat list directly (handles @lid / @c.us mismatches across linked devices)
+    try {
+      const archived = await archivedModels();
+      for (const c of archived) {
+        const wid = c && c.id;
+        if (!wid) continue;
+        const cid = wid._serialized || String(wid);
+        if (ids.has(cid)) return c;
+        if (pCands.size) {
+          const pn = await resolvePhone(wid);
+          const pnDigits = String(pn || '').replace(/\D/g, '');
+          if (pnDigits && (pCands.has(pnDigits) || (pnDigits.length === 12 && pnDigits.startsWith('91') && pCands.has(pnDigits.slice(2))))) {
+            return c;
+          }
+        }
+      }
+    } catch (_) {}
+    return fallback;
   }
+
+  async function unarchive(chatId, phone) {
+    await close(chatId);
+    const model = await findChatModel(chatId, phone);
+    const targetId = (model && model.id && (model.id._serialized || String(model.id))) || chatId;
+    if (model && !model.archive) {
+      return { ok: true, method: 'already_unarchived', targetId };
+    }
+
+    const errors = [];
+    const checkDone = async () => {
+      await sleep(500);
+      const c = WPP.chat.get(targetId) || model;
+      return !(c && c.archive);
+    };
+
+    // 1. Primary WA-JS API: WPP.chat.archive(id, false)
+    if (typeof WPP.chat.archive === 'function') {
+      try {
+        await withTimeout(WPP.chat.archive(targetId, false), 20000, 'Unarchive (archive=false)');
+        if (await checkDone()) return { ok: true, method: 'WPP.chat.archive', targetId };
+      } catch (e) {
+        errors.push('archive(false): ' + errText(e));
+      }
+    }
+
+    // 2. WA-JS alias: WPP.chat.unarchive(id)
+    if (typeof WPP.chat.unarchive === 'function') {
+      try {
+        await withTimeout(WPP.chat.unarchive(targetId), 20000, 'Unarchive');
+        if (await checkDone()) return { ok: true, method: 'WPP.chat.unarchive', targetId };
+      } catch (e) {
+        errors.push('unarchive(): ' + errText(e));
+      }
+    }
+
+    // 3. WhatsApp Web internal Cmd.archiveChat(chatModel, false)
+    try {
+      const cmd = WPP.whatsapp && WPP.whatsapp.Cmd;
+      const m = WPP.chat.get(targetId) || model;
+      if (cmd && typeof cmd.archiveChat === 'function' && m) {
+        await withTimeout(Promise.resolve(cmd.archiveChat(m, false)), 20000, 'Cmd.archiveChat');
+        if (await checkDone()) return { ok: true, method: 'Cmd.archiveChat', targetId };
+      }
+    } catch (e) {
+      errors.push('Cmd.archiveChat: ' + errText(e));
+    }
+
+    const c = WPP.chat.get(targetId) || model;
+    const stillArchived = !!(c && c.archive);
+    return {
+      ok: !stillArchived,
+      stillArchived,
+      targetId,
+      error: errors.join(' | ') || 'chat.archive remained true',
+    };
+  }
+
   async function markUnread(chatId) {
     // An open chat would immediately be marked as read again.
     await close(chatId);
     await withTimeout(WPP.chat.markIsUnread(chatId), 20000, 'Marking as unread');
+    return true;
+  }
+  async function markRead(chatId) {
+    try { await withTimeout(WPP.chat.markIsRead(chatId), 20000, 'Marking as read'); } catch (_) {}
+    await close(chatId);
     return true;
   }
 
@@ -375,7 +652,8 @@ function activeId() {
     return (await archivedModels()).length;
   }
 
-  window.__fkwa = {v:4, listArchived, archivedCount, scan, fetchMany, open, close, unarchive, markUnread };
+  window.__fkwa = {v:8, listArchived, archivedCount, findChatsByPhones, scan, fetchMany,
+                   open, close, unarchive, markUnread, markRead };
   return true;
 }"""
 
@@ -405,7 +683,7 @@ PANEL_COUNT_JS = r"""() => {
 # tiles / document rows and their tick boxes, the "N selected" counter and the
 # download button.  Pure DOM, no class names (they change with every release).
 UI_JS = r"""() => {
-  if (window.__fkui && window.__fkui.v === 4) return true;
+  if (window.__fkui && window.__fkui.v === 5) return true;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const rectOf = (el) => el.getBoundingClientRect();
   const visible = (el) => {
@@ -648,9 +926,118 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
     return { ok: true, scrolled: true, reachedTop: stable >= 3 };
   }
 
-  window.__fkui = {v:4, selectedCount, tab, mediaLinksDocs, clickMediaLinksDocs, infoOpen,
+  // Opens the Archived drawer in the left sidebar (top or bottom of chat list)
+  // and scrolls it all the way down so WhatsApp Web loads every older archived
+  // chat from IndexedDB into ChatStore before listArchived() runs.
+  async function hydrateArchivedList(maxMs) {
+    const onLeft = (el) => {
+      if (el.closest('#main')) return false;
+      const r = rectOf(el);
+      return r.width > 0 && r.height > 0 && r.left < innerWidth * 0.42 && r.right <= innerWidth * 0.6;
+    };
+
+    const findLeftText = (re) => {
+      for (const el of document.querySelectorAll('#app span, #app div, #app button, #app h1, #app h2, #app [role="button"]')) {
+        const t = ownText(el);
+        if (t && t.length <= 40 && re.test(t) && visible(el) && onLeft(el)) return el;
+      }
+      return null;
+    };
+
+    const findBackBtn = () => {
+      for (const el of document.querySelectorAll('#app [data-icon="back"], #app [data-icon="arrow-back"], #app [data-icon*="back-refreshed"], #app [aria-label="Back"]')) {
+        if (visible(el) && onLeft(el)) return el.closest('button, [role="button"]') || el;
+      }
+      return null;
+    };
+
+    const leftScroller = () => {
+      let best = null, bestScore = 0;
+      for (const el of document.querySelectorAll('#app div')) {
+        if (el.closest('#main')) continue;
+        if (el.scrollHeight <= el.clientHeight + 4 || el.clientHeight < 120) continue;
+        const oy = getComputedStyle(el).overflowY;
+        if (oy !== 'auto' && oy !== 'scroll') continue;
+        const r = rectOf(el);
+        if (!visible(el) || r.left >= innerWidth * 0.42 || r.right > innerWidth * 0.6) continue;
+        const score = r.height * r.width;
+        if (score > bestScore) { bestScore = score; best = el; }
+      }
+      return best;
+    };
+
+    const findArchivedTrigger = () => {
+      const lbl = findLeftText(/^archived$/i);
+      if (lbl) return lbl.closest('button, [role="button"], [role="listitem"]') || lbl;
+      for (const el of document.querySelectorAll('#app [data-icon*="archive" i], #app [aria-label*="Archived" i]')) {
+        if (visible(el) && onLeft(el)) return el.closest('button, [role="button"], [role="listitem"]') || el;
+      }
+      return null;
+    };
+
+    let openedByUs = false;
+    // Check if we are not already inside the Archived drawer
+    if (!findBackBtn()) {
+      const mainSc = leftScroller();
+      if (mainSc) { mainSc.scrollTop = 0; await sleep(250); }
+      let trigger = findArchivedTrigger();
+      // If "Keep chats archived" is off, Archived sits at the bottom of the main chat list
+      if (!trigger && mainSc) {
+        mainSc.scrollTop = mainSc.scrollHeight;
+        await sleep(350);
+        trigger = findArchivedTrigger();
+      }
+      if (!trigger) return { ok: false, reason: 'Archived button not found in sidebar' };
+      trigger.click();
+      openedByUs = true;
+      for (let i = 0; i < 15; i++) {
+        await sleep(200);
+        if (findBackBtn()) break;
+      }
+    }
+
+    await sleep(450);
+    const end = Date.now() + (maxMs || 25000);
+    let lastH = -1, lastCount = -1, stable = 0, steps = 0;
+    while (Date.now() < end && stable < 3) {
+      let count = -1;
+      try {
+        if (window.__fkwa && window.__fkwa.archivedCount) {
+          count = await window.__fkwa.archivedCount();
+        }
+      } catch (_) {}
+
+      const sc = leftScroller();
+      if (!sc) {
+        if (count === lastCount && count >= 0) stable++;
+        else { stable = 0; lastCount = count; }
+        await sleep(400);
+        continue;
+      }
+
+      const atBottom = sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4;
+      if (!atBottom) {
+        sc.scrollTop = Math.min(sc.scrollHeight, sc.scrollTop + Math.max(280, Math.floor(sc.clientHeight * 0.8)));
+        steps++;
+        stable = 0;
+      } else {
+        sc.scrollTop = sc.scrollHeight;
+        if (sc.scrollHeight === lastH && count === lastCount) stable++;
+        else { stable = 0; lastH = sc.scrollHeight; lastCount = count; }
+      }
+      await sleep(400);
+    }
+
+    if (openedByUs) {
+      const back = findBackBtn();
+      if (back) { back.click(); await sleep(300); }
+    }
+    return { ok: true, steps, count: lastCount };
+  }
+
+  window.__fkui = {v:5, selectedCount, tab, mediaLinksDocs, clickMediaLinksDocs, infoOpen,
                    galleryOpen, headerTargets, menuItem, dumpRight, galleryOnTop, items,
-                   checkboxIn, scroll, downloadButton, scrollChatTop };
+                   checkboxIn, scroll, downloadButton, scrollChatTop, hydrateArchivedList };
   return true;
 }"""
 
@@ -693,10 +1080,150 @@ def _emit(q: queue.Queue, **kw):
     q.put(kw)
 
 
-# ── Order id extraction & matching ──────────────────────────────────
+# ── Customised Premium 4x6 & folder naming helpers ──────────────────
 
-# "OD" (OCR may read O as 0/Q, D as 0/O) + a run of digits / digit look-alikes.
-_OD_RE = re.compile(r"[O0Q]\s?[D0O]\s?[:#.\-]?\s?([0-9OQDILSBZ|]{14,24})", re.I)
+def _is_premium_4x6(product: str) -> bool:
+    return bool(_PREMIUM_4X6_RE.search(product or ""))
+
+
+def _premium_4x6_folder_name(orig_name: str) -> str:
+    """Rename e.g. 'shahul-1234' -> 'FLIPKART_shahul-1234-4x6' without double prefix/suffix."""
+    name = orig_name
+    if not name.upper().startswith("FLIPKART_"):
+        name = f"FLIPKART_{name}"
+    if not name.lower().endswith("-4x6"):
+        name = f"{name}-4x6"
+    return name
+
+
+def _move_to_4x6_folder(folder: Path, base: Path) -> Path:
+    """Rename an order folder to FLIPKART_<name>-4x6 and move it into the sibling
+    ship-4-6-image folder located alongside `base`."""
+    dest_root = base.parent / PREMIUM_4X6_FOLDER_NAME
+    dest_root.mkdir(parents=True, exist_ok=True)
+    new_name = _premium_4x6_folder_name(folder.name)
+    dest_folder = dest_root / new_name
+
+    if folder.resolve() == dest_folder.resolve():
+        return dest_folder
+
+    if folder.name != new_name:
+        renamed_src = folder.parent / new_name
+        if renamed_src.exists() and renamed_src.resolve() != folder.resolve():
+            shutil.rmtree(renamed_src)
+        folder.rename(renamed_src)
+        folder = renamed_src
+
+    if folder.parent.resolve() != dest_root.resolve():
+        if dest_folder.exists():
+            shutil.rmtree(dest_folder)
+        shutil.move(str(folder), str(dest_folder))
+    return dest_folder
+
+
+def _clean_mobile_for_folder(phone: str) -> str:
+    """Normalize WhatsApp phone to digits (10-digit Indian mobile if +91...) for folder naming."""
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    return digits if len(digits) >= 8 else ""
+
+
+def _append_mobile_to_folder(folder: Path, phone: str) -> Path:
+    """Rename e.g. 'shahul-1234' -> 'shahul-1234-9566198122' without double-appending."""
+    mobile = _clean_mobile_for_folder(phone)
+    if not mobile or not folder.is_dir():
+        return folder
+    if folder.name.endswith(f"-{mobile}") or f"-{mobile}-" in folder.name:
+        return folder
+    new_path = folder.parent / f"{folder.name}-{mobile}"
+    if new_path.exists():
+        return folder
+    folder.rename(new_path)
+    return new_path
+
+
+# ── Amazon folder parsing & mode helpers ────────────────────────────
+
+# Matches e.g.:
+#   Aarthi Yerrawar-9543-71816099459-4 X 3 - 18 PHOTOS
+#   Alix-8312-9540063009-4 X 3 - 54 PHOTOS
+#   Dr.Dhanasree Cv-4346-9539015015-4x6
+_AMAZON_FOLDER_RE = re.compile(r"^(.*?)-(\d{4})-(\+?\d{8,15})(?:-(.*))?$")
+_AMAZON_PHONE_FALLBACK_RE = re.compile(r"(?:^|[-_\s])(\+?\d{10,15})(?:$|[-_\s])")
+_AMAZON_SKIP_DIRS = {"label", "whatsapp_debug"}
+
+
+def _parse_amazon_folder(folder: Path) -> dict:
+    """Extract buyer, 4-digit order ID, mobile number, and variant/product from an
+    Amazon order folder name."""
+    name = folder.name
+    m = _AMAZON_FOLDER_RE.match(name)
+    if m:
+        buyer = (m.group(1) or "").strip()
+        order_id = (m.group(2) or "").strip()
+        phone = re.sub(r"\D", "", m.group(3) or "")
+        product = (m.group(4) or "").strip()
+        return {
+            "folder": folder,
+            "folder_name": name,
+            "buyer": buyer,
+            "order_id": order_id,
+            "phone": phone,
+            "product": product,
+        }
+    fb = _AMAZON_PHONE_FALLBACK_RE.search(name)
+    phone = re.sub(r"\D", "", fb.group(1)) if fb else ""
+    return {
+        "folder": folder,
+        "folder_name": name,
+        "buyer": name,
+        "order_id": "",
+        "phone": phone,
+        "product": "",
+    }
+
+
+def _scan_amazon_folders(base: Path) -> list[dict]:
+    """List order subfolders inside an Amazon ship-image folder."""
+    items: list[dict] = []
+    for p in sorted(base.iterdir(), key=lambda x: x.name.lower()):
+        if not p.is_dir():
+            continue
+        if p.name.startswith(".") or p.name.lower() in _AMAZON_SKIP_DIRS:
+            continue
+        items.append(_parse_amazon_folder(p))
+    return items
+
+
+def _processed_amazon_folders(base: Path) -> set[str]:
+    """Order folder names already handled in this folder's WhatsAppMediaReport*.csv."""
+    done: set[str] = set()
+    for path in sorted(base.glob("WhatsAppMediaReport*.csv")):
+        try:
+            with open(path, newline="", encoding="utf-8-sig") as f:
+                for r in csv.DictReader(f):
+                    status = (r.get("Result") or "").strip().lower()
+                    if status not in PROCESSED_STATUSES or "dry run" in (r.get("WhatsApp Action") or ""):
+                        continue
+                    fname = (r.get("Order Folder") or "").strip()
+                    if fname:
+                        done.add(fname.lower())
+        except (OSError, csv.Error) as exc:
+            log.warning("Cannot read %s: %s", path.name, exc)
+    return done
+
+
+# ── Order id extraction & matching (Flipkart) ───────────────────────
+
+# "OD" (OCR may read O as 0/Q/C/G/U, D as 0/O) + a run of digits / digit look-alikes.
+_OD_RE = re.compile(r"[O0QCGU]\s?[D0O]\s?[:#.\-]?\s?([0-9OQDILSBZ|]{14,26})", re.I)
+# Fallback when OCR drops "OD" but keeps "Order #439417318451424100"
+_ORDER_HASH_RE = re.compile(r"(?:order\s*(?:id|no|#)?|#|id)\s*[:#.\-]?\s*([0-9OQDILSBZ|]{16,24})", re.I)
+# Bare 17-22 digit-like run in OCR text (matched ONLY against known orders in Flipkart_Orders_Report.txt)
+_OCR_BARE_RUN_RE = re.compile(r"(?<![0-9A-Z])([0-9OQDILSBZ|]{17,22})(?![0-9A-Z])", re.I)
 _TEXT_OD_RE = re.compile(r"(?<![A-Z0-9])OD\s?[:#.\-]?\s?(\d{14,24})", re.I)
 _BARE18_RE = re.compile(r"(?<!\d)(\d{18})(?!\d)")
 _DIGIT_GAP_RE = re.compile(r"(?<=\d)[ \-](?=\d)")
@@ -723,6 +1250,29 @@ def _od_digit_runs(text: str) -> list[str]:
     """Digit strings that follow an 'OD' marker (OCR look-alikes normalised)."""
     text = _DIGIT_GAP_RE.sub("", text or "")
     return [m.group(1).upper().translate(_CONFUSABLES) for m in _OD_RE.finditer(text)]
+
+
+def _order_hash_digit_runs(text: str) -> list[str]:
+    """Digit strings following 'Order #' / '#' when OCR dropped the 'OD' prefix."""
+    text = _DIGIT_GAP_RE.sub("", text or "")
+    out = []
+    for m in _ORDER_HASH_RE.finditer(text):
+        run = m.group(1).upper().translate(_CONFUSABLES)
+        if run.isdigit() and len(run) >= 16:
+            out.append(run)
+    return out
+
+
+def _ocr_bare_digit_runs(text: str) -> list[str]:
+    """Bare 17-22 digit runs from OCR lines (used strictly for known-order matching)."""
+    text = _DIGIT_GAP_RE.sub("", text or "")
+    out = []
+    for m in _OCR_BARE_RUN_RE.finditer(text):
+        raw = m.group(1)
+        # Require mostly real digits so words are never confused for order IDs
+        if sum(ch.isdigit() for ch in raw) >= 13:
+            out.append(raw.upper().translate(_CONFUSABLES))
+    return out
 
 
 def _text_od_digit_runs(text: str) -> list[str]:
@@ -813,7 +1363,7 @@ def _extract_shipped_from_lines(lines: list[str]) -> str:
 
 
 class OrderIndex:
-    """FlipkartReport.txt + order folders of one ship image folder."""
+    """Flipkart_Orders_Report.txt+ order folders of one ship image folder."""
 
     def __init__(self, base: Path):
         self.base = base
@@ -829,20 +1379,42 @@ class OrderIndex:
         """Classify an extracted digit string.
 
         Returns ("exact" | "fuzzy" | "unknown", 18-digit id) or None for noise.
-        Fuzzy matching (OCR misread one digit) only accepts a single clear
-        winner, so two near-identical order ids can never be confused.
+        Checks full string, leading/trailing 18 digits, and sliding 18-digit
+        windows (handles stray '#' before or copy-icon artifacts after the ID).
+        Fuzzy matching accepts up to 2 OCR errors only when the best match is
+        at least 3 edits closer than the next candidate.
         """
-        variants = [digits] + ([digits[:18]] if len(digits) > 18 else [])
+        variants: list[str] = [digits]
+        if len(digits) > 18:
+            for cand in (digits[:18], digits[-18:]):
+                if cand not in variants:
+                    variants.append(cand)
+            if len(digits) <= 22:
+                for start in range(1, len(digits) - 18):
+                    sub = digits[start:start + 18]
+                    if sub not in variants:
+                        variants.append(sub)
+
         for v in variants:
             if v in self.by_digits:
                 return "exact", v
-        if fuzzy:
+
+        if fuzzy and self.by_digits:
+            best: tuple[int, int, str] | None = None  # (dist, runner_up_dist, ref)
             for v in variants:
                 if not 17 <= len(v) <= 19:
                     continue
-                dists = sorted((_edit_distance(v, r), r) for r in self.by_digits)
-                if dists and dists[0][0] <= 1 and (len(dists) == 1 or dists[1][0] >= 3):
-                    return "fuzzy", dists[0][1]
+                dists = sorted((_edit_distance(v, r, cap=5), r) for r in self.by_digits)
+                if not dists:
+                    continue
+                d0, ref = dists[0]
+                d1 = dists[1][0] if len(dists) > 1 else 99
+                if d0 <= 2 and d1 >= d0 + 3:
+                    if best is None or d0 < best[0]:
+                        best = (d0, d1, ref)
+            if best is not None:
+                return "fuzzy", best[2]
+
         for v in variants:
             if len(v) == 18:
                 return "unknown", v
@@ -853,8 +1425,37 @@ class OrderIndex:
         folder = self.base / entry["folder_key"]
         if folder.is_dir():
             return folder
-        same_digits = [f for f in self.folders if f.name.endswith("-" + entry["digits"])]
-        return same_digits[0] if len(same_digits) == 1 else None
+        # Match folders already renamed with a mobile number: e.g. shahul-1234-9566198122
+        prefixed = [
+            f for f in self.folders
+            if f.is_dir() and f.name.startswith(entry["folder_key"] + "-")
+        ]
+        if len(prefixed) == 1:
+            return prefixed[0]
+        same_digits = [
+            f for f in self.folders
+            if f.is_dir() and (
+                f.name.endswith("-" + entry["digits"])
+                or f"-{entry['digits']}-" in f.name
+            )
+        ]
+        if len(same_digits) == 1:
+            return same_digits[0]
+        # Re-run support: check if a Customised Premium 4x6 order was already moved to ship-4-6-image
+        if _is_premium_4x6(entry.get("product", "")):
+            dest_root = self.base.parent / PREMIUM_4X6_FOLDER_NAME
+            moved = dest_root / _premium_4x6_folder_name(entry["folder_key"])
+            if moved.is_dir():
+                return moved
+            if dest_root.is_dir():
+                prefix_4x6 = f"FLIPKART_{entry['folder_key']}-"
+                matches_4x6 = [
+                    p for p in dest_root.iterdir()
+                    if p.is_dir() and p.name.startswith(prefix_4x6)
+                ]
+                if len(matches_4x6) == 1:
+                    return matches_4x6[0]
+        return None
 
 
 class OrderIdFinder:
@@ -885,17 +1486,39 @@ class OrderIdFinder:
 
     def add_ocr(self, lines: list[str], source: str) -> list[str]:
         hits: list[str] = []
+        joined = " ".join(lines)
+
+        def try_runs(runs: list[str], known_only: bool = False):
+            for run in runs:
+                res = self.index.match(run, fuzzy=True)
+                if not res:
+                    continue
+                if known_only and res[0] == "unknown":
+                    continue
+                d = self._add(res, source)
+                if d:
+                    hits.append(d)
+
+        # 1. Standard OD... patterns on individual lines, then joined lines
         for line in lines:
-            for run in _od_digit_runs(line):
-                d = self._add(self.index.match(run, fuzzy=True), source)
-                if d:
-                    hits.append(d)
+            try_runs(_od_digit_runs(line))
         if not hits:
-            # The id may be split over two OCR lines.
-            for run in _od_digit_runs(" ".join(lines)):
-                d = self._add(self.index.match(run, fuzzy=True), source)
-                if d:
-                    hits.append(d)
+            try_runs(_od_digit_runs(joined))
+
+        # 2. "Order #4394..." patterns when OCR dropped "OD"
+        if not hits:
+            for line in lines:
+                try_runs(_order_hash_digit_runs(line))
+        if not hits:
+            try_runs(_order_hash_digit_runs(joined))
+
+        # 3. Bare 17-22 digit runs matched strictly against known Flipkart_Orders_Report.txtorders
+        if not hits:
+            for line in lines:
+                try_runs(_ocr_bare_digit_runs(line), known_only=True)
+        if not hits:
+            try_runs(_ocr_bare_digit_runs(joined), known_only=True)
+
         return hits
 
     def ids(self) -> list[str]:
@@ -912,8 +1535,9 @@ _ocr_init_lock = threading.Lock()
 _ocr_pool: ThreadPoolExecutor | None = None
 
 
-def _ocr_engine():
-    eng = getattr(_ocr_local, "engine", None)
+def _ocr_engine(rescue: bool = False):
+    attr = "rescue_engine" if rescue else "engine"
+    eng = getattr(_ocr_local, attr, None)
     if eng is not None:
         return eng, _ocr_local.np
     with _ocr_init_lock:
@@ -937,29 +1561,35 @@ def _ocr_engine():
         finally:
             ort_utils.SessionOptions = base_options
         eng.use_angle_cls = False   # screenshots are upright; saves time
-        # Detect text boxes on a <=960px copy (fast); recognition still reads
-        # the boxes from the full-resolution image (accurate).
         det_resize = eng.text_detector.preprocess_op[0]
-        det_resize.limit_type, det_resize.limit_side_len = "max", 960
-    _ocr_local.engine, _ocr_local.np = eng, np
+        if rescue:
+            # High-sensitivity settings for faint light-gray or compressed text
+            det_resize.limit_type, det_resize.limit_side_len = "max", 1600
+            post = getattr(eng.text_detector, "postprocess_op", None)
+            if post is not None:
+                if hasattr(post, "box_thresh"):
+                    post.box_thresh = 0.25
+                if hasattr(post, "thresh"):
+                    post.thresh = 0.20
+                if hasattr(post, "unclip_ratio"):
+                    post.unclip_ratio = 1.8
+            if hasattr(eng, "text_score"):
+                eng.text_score = 0.30
+        else:
+            # 1280px cap paired with 1200px tiles keeps full 900px screenshot width intact
+            det_resize.limit_type, det_resize.limit_side_len = "max", 1280
+    setattr(_ocr_local, attr, eng)
+    _ocr_local.np = np
     return eng, np
 
 
-def _ocr_pil(img) -> tuple[list[str], str]:
-    from PIL import Image, ImageOps
-
-    eng, np = _ocr_engine()
-    img = ImageOps.exif_transpose(img).convert("RGB")
+def _run_ocr_tiles(img, eng, np, tile_height: int) -> tuple[list[str], str]:
     w, h = img.size
-    if w > OCR_MAX_WIDTH:
-        img = img.resize((OCR_MAX_WIDTH, max(1, round(h * OCR_MAX_WIDTH / w))),
-                         Image.BILINEAR)
-        w, h = img.size
-    if h <= OCR_TILE_HEIGHT * 1.25:
+    if h <= tile_height * 1.2:
         tiles = [(0, img)]
     else:
-        step = OCR_TILE_HEIGHT - 150
-        tiles = [(y, img.crop((0, y, w, min(h, y + OCR_TILE_HEIGHT)))) for y in range(0, h, step)]
+        step = max(200, tile_height - 180)
+        tiles = [(y, img.crop((0, y, w, min(h, y + tile_height)))) for y in range(0, h, step)]
     lines: list[str] = []
     boxes: list[dict] = []
     for y_off, tile in tiles:
@@ -985,7 +1615,67 @@ def _ocr_pil(img) -> tuple[list[str], str]:
     return lines, shipped
 
 
-def _ocr_file(path: str, mime: str) -> tuple[list[str], str]:
+def _has_order_candidate(lines: list[str]) -> bool:
+    joined = " ".join(lines)
+    return bool(
+        _od_digit_runs(joined)
+        or _order_hash_digit_runs(joined)
+        or _ocr_bare_digit_runs(joined)
+    )
+
+
+def _ocr_pil(img, rescue: bool = False) -> tuple[list[str], str]:
+    from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+    eng, np = _ocr_engine(rescue=rescue)
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    w, h = img.size
+
+    if not rescue:
+        if w > OCR_MAX_WIDTH:
+            img = img.resize((OCR_MAX_WIDTH, max(1, round(h * OCR_MAX_WIDTH / w))),
+                             Image.BILINEAR)
+        return _run_ocr_tiles(img, eng, np, OCR_TILE_HEIGHT)
+
+    # Rescue pass: upscale small screenshots to 1200px wide, cap very large ones at 1600px
+    if w < 1200:
+        scale = 1200 / max(w, 1)
+        img = img.resize((1200, max(1, round(h * scale))), Image.LANCZOS)
+    elif w > 1600:
+        img = img.resize((1600, max(1, round(h * 1600 / w))), Image.LANCZOS)
+
+    gray = ImageOps.grayscale(img)
+    enhanced = ImageOps.autocontrast(gray, cutoff=2)
+    enhanced = ImageEnhance.Contrast(enhanced).enhance(1.8)
+    enhanced = enhanced.filter(ImageFilter.UnsharpMask(radius=1.5, percent=180, threshold=2))
+
+    # Try contrast-boosted grayscale first (best for Flipkart light-gray text),
+    # then full-res RGB, then inverted grayscale (for Dark Mode screenshots).
+    variants = [
+        enhanced.convert("RGB"),
+        img,
+        ImageOps.autocontrast(ImageOps.invert(gray), cutoff=2)
+        .filter(ImageFilter.UnsharpMask(radius=1.5, percent=180, threshold=2))
+        .convert("RGB"),
+    ]
+
+    all_lines: list[str] = []
+    seen_lines: set[str] = set()
+    best_shipped = ""
+    for var_img in variants:
+        v_lines, v_ship = _run_ocr_tiles(var_img, eng, np, OCR_TILE_HEIGHT)
+        if v_ship and not best_shipped:
+            best_shipped = v_ship
+        for ln in v_lines:
+            if ln not in seen_lines:
+                seen_lines.add(ln)
+                all_lines.append(ln)
+        if _has_order_candidate(v_lines):
+            break
+    return all_lines, best_shipped
+
+
+def _ocr_file(path: str, mime: str, rescue: bool = False) -> tuple[list[str], str]:
     """Text lines and Shipped date of an image or of the first pages of a PDF."""
     if mime == "application/pdf" or path.lower().endswith(".pdf"):
         import fitz
@@ -993,17 +1683,18 @@ def _ocr_file(path: str, mime: str) -> tuple[list[str], str]:
 
         lines: list[str] = []
         shipped = ""
+        scale = 3 if rescue else 2
         with fitz.open(path) as doc:
             for page in list(doc)[:3]:
                 text = page.get_text("text") or ""
-                if _od_digit_runs(text):
+                if not rescue and _od_digit_runs(text):
                     page_lines = text.splitlines()
                     lines.extend(page_lines)
                     if not shipped:
                         shipped = _extract_shipped_from_lines(page_lines)
                     continue
-                pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
-                p_lines, p_ship = _ocr_pil(Image.open(io.BytesIO(pix.tobytes("png"))))
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
+                p_lines, p_ship = _ocr_pil(Image.open(io.BytesIO(pix.tobytes("png"))), rescue=rescue)
                 lines.extend(p_lines)
                 if not shipped and p_ship:
                     shipped = p_ship
@@ -1016,12 +1707,12 @@ def _ocr_file(path: str, mime: str) -> tuple[list[str], str]:
     except Exception:
         pass
     with Image.open(path) as img:
-        if img.format == "JPEG" and img.width > OCR_MAX_WIDTH:
-            # Decode big photos at reduced scale (much faster than full decode + resize).
+        if not rescue and img.format == "JPEG" and img.width > OCR_MAX_WIDTH:
+            # Pass 1 fast decode; Rescue pass decodes full resolution without JPEG draft blur
             img.draft("RGB", (OCR_MAX_WIDTH, max(1, img.height * OCR_MAX_WIDTH // img.width)))
         if getattr(img, "is_animated", False):
             img.seek(0)
-        return _ocr_pil(img)
+        return _ocr_pil(img, rescue=rescue)
 
 
 def _get_ocr_pool() -> ThreadPoolExecutor:
@@ -1038,6 +1729,11 @@ _EXT_BY_MIME = {
     "image/webp": ".webp", "image/gif": ".gif", "image/heic": ".heic",
     "video/mp4": ".mp4", "video/3gpp": ".3gp", "video/quicktime": ".mov",
     "application/pdf": ".pdf",
+}
+
+_OCR_IMAGE_EXTS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif",
+    ".bmp", ".tif", ".tiff", ".jfif", ".gif", ".avif",
 }
 
 
@@ -1112,7 +1808,7 @@ REPORT_COLUMNS = [
     ("photos", "Photos"), ("videos", "Videos"), ("docs", "Documents"),
     ("saved", "Saved"), ("already", "Already In Folder"), ("failed", "Failed Downloads"),
     ("own", "Sent By You"), ("method", "Download Method"), ("reason", "Reason / Notes"),
-    ("chat_id", "Chat ID"),
+    ("chat_id", "Chat ID"), ("run_id", "Run ID"),
 ]
 _REPORT_HEADER = [title for _, title in REPORT_COLUMNS]
 _CSV_TO_KEY = {title: key for key, title in REPORT_COLUMNS}
@@ -1120,7 +1816,7 @@ _INT_FIELDS = {"panel_count", "photos", "videos", "docs", "saved", "already", "f
 
 
 def _lookup_qty_product(order_id_str: str, index: OrderIndex | None) -> tuple[str, str]:
-    """Match one or more OD... order IDs against FlipkartReport.txt."""
+    """Match one or more OD... order IDs against Flipkart_Orders_Report.txt."""
     if not order_id_str or index is None:
         return "", ""
     qtys, prods = [], []
@@ -1146,14 +1842,17 @@ def _report_header_ok(path: Path) -> bool:
 
 def _append_report(base: Path, rows: list[dict]) -> Path:
     path = base / CHAT_REPORT_FILENAME
-    if path.exists() and path.stat().st_size and not _report_header_ok(path):
-        # Written by an older version with other columns: keep it aside once.
+    for _ in range(2):
         try:
-            path.rename(base / f"WhatsAppMediaReport_old_{datetime.now():%Y%m%d_%H%M%S}.csv")
-        except OSError:
-            path = base / "WhatsAppMediaReport_v2.csv"
-    for attempt in range(2):
-        try:
+            if path.exists() and path.stat().st_size > 0 and not _report_header_ok(path):
+                # Upgrade existing CSV in-place without deleting or renaming it.
+                with open(path, newline="", encoding="utf-8-sig") as f:
+                    old_rows = list(csv.DictReader(f))
+                with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                    w = csv.writer(f)
+                    w.writerow(_REPORT_HEADER)
+                    for old in old_rows:
+                        w.writerow([old.get(title, "") for _, title in REPORT_COLUMNS])
             is_new = not path.exists() or path.stat().st_size == 0
             with open(path, "a", newline="", encoding="utf-8-sig" if is_new else "utf-8") as f:
                 w = csv.writer(f)
@@ -1510,7 +2209,7 @@ def _ensure_helper(browser, page, q, task_id, label: str = "",
     if not force_reset:
         try:
             if not page.is_closed() and page.evaluate(
-                    "() => !!(window.__fkwa && window.__fkwa.v === 4 && window.WPP && window.WPP.isReady)"):
+                    "() => !!(window.__fkwa && window.__fkwa.v === 8 && window.WPP && window.WPP.isReady)"):
                 return page
         except Exception as exc:
             if _is_crashed_error(exc):
@@ -1538,6 +2237,21 @@ def _wait_chat_list_stable(page, task_id, max_wait: float = 25.0) -> int:
         last = n
         time.sleep(1.5)
     return max(last, 0)
+
+
+def _hydrate_archived_list(page, task_id) -> None:
+    """Open and scroll WhatsApp's Archived drawer to the very bottom so older
+    archived chats are loaded from IndexedDB into ChatStore before listing."""
+    if _is_stopped(task_id):
+        return
+    try:
+        page.evaluate(UI_JS)
+        before = page.evaluate("() => window.__fkwa.archivedCount()")
+        res = page.evaluate("() => window.__fkui.hydrateArchivedList(25000)")
+        after = page.evaluate("() => window.__fkwa.archivedCount()")
+        log.info("Archived drawer hydration: %s -> %s chats (%s)", before, after, res)
+    except Exception as exc:
+        log.warning("Archived drawer hydration skipped: %s", str(exc).splitlines()[0])
 
 
 def _ui_wait(page, ms: int) -> None:
@@ -1940,7 +2654,7 @@ def _ui_debug(page, ctx: dict, phone: str, error: str = "") -> str:
         return ""
 
 
-# ── Per-chat Stage 1 (Browser download) & Stage 2 (OCR + Save) ─────
+# ── Per-chat Stage 1 (Browser download) & Stage 2 (Save / OCR) ─────
 
 _WA_NAME_TS_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2}) at (\d{1,2})\.(\d{2})\.(\d{2})")
 
@@ -1966,7 +2680,8 @@ def _sent_by_me(name: str, items: list[dict]) -> bool:
 
 def _is_ocr_file(f: dict) -> bool:
     mime = (f.get("mime") or "").lower()
-    return mime.startswith("image/") or mime == "application/pdf" or str(f["path"]).lower().endswith(".pdf")
+    ext = Path(str(f["path"])).suffix.lower()
+    return mime.startswith("image/") or mime == "application/pdf" or ext == ".pdf" or ext in _OCR_IMAGE_EXTS
 
 
 def _download(page, items, dest: Path, ctx) -> dict:
@@ -2009,7 +2724,7 @@ def _wpp_files(page, items, dest: Path, ctx) -> tuple[list[dict], list[str]]:
 
 def _open_chat_on_page(page, chat: dict, phone_display: str, progress_cb) -> tuple[str, dict]:
     """Open a chat on a linked device. Tries chat['id'] first, then falls back
-    to <phone>@c.us in case @lid differs across linked devices."""
+    to <phone>@c.us and local phone lookup in case @lid differs across devices."""
     eff_id = chat["id"]
     opened = page.evaluate("(id) => window.__fkwa.open(id)", eff_id)
     if opened.get("ok"):
@@ -2031,39 +2746,76 @@ def _open_chat_on_page(page, chat: dict, phone_display: str, progress_cb) -> tup
         opened2 = page.evaluate("(id) => window.__fkwa.open(id)", alt_id)
         if opened2.get("ok"):
             return alt_id, opened2
+
+    if digits:
+        try:
+            resolved = page.evaluate("(p) => window.__fkwa.findChatsByPhones([p])", digits) or {}
+            found = resolved.get(digits)
+            if found and found.get("id") and found["id"] not in (eff_id, alt_id):
+                progress_cb("opening chat via resolved device id")
+                opened3 = page.evaluate("(id) => window.__fkwa.open(id)", found["id"])
+                if opened3.get("ok"):
+                    return found["id"], opened3
+        except Exception:
+            pass
     return eff_id, opened
 
 
-def _drain_actions(page, action_q: queue.Queue, fallback_q: queue.Queue, slot: int) -> None:
-    """Execute queued WhatsApp post-actions (markUnread / unarchive) safely
-    between chats on this browser thread."""
+def _drain_actions(page, action_q: queue.Queue, fallback_q: queue.Queue, slot: int) -> bool:
+    """Execute queued WhatsApp post-actions (markRead / markUnread / unarchive)
+    safely between chats on this browser thread. Returns True if any action ran."""
     if page is None or page.is_closed():
-        return
+        return False
+    did_any = False
     for q_src in (action_q, fallback_q):
         while True:
             try:
                 eff_id, action, phone = q_src.get_nowait()
             except queue.Empty:
                 break
+            did_any = True
             try:
                 _close_side_panels(page)
                 if action == "unarchive":
-                    page.evaluate("(id) => window.__fkwa.unarchive(id)", eff_id)
+                    res = page.evaluate(
+                        "([id, ph]) => window.__fkwa.unarchive(id, ph)", [eff_id, phone]
+                    )
+                    if not (isinstance(res, dict) and res.get("ok")):
+                        _ui_wait(page, 600)
+                        res = page.evaluate(
+                            "([id, ph]) => window.__fkwa.unarchive(id, ph)", [eff_id, phone]
+                        )
+                    if isinstance(res, dict) and res.get("ok"):
+                        log.info("[B%d] Unarchived %s (%s)", slot, phone, res.get("method", ""))
+                    else:
+                        log.warning("[B%d] Unarchive failed for %s: %s", slot, phone, res)
                 elif action == "unread":
                     page.evaluate("(id) => window.__fkwa.markUnread(id)", eff_id)
+                elif action == "read":
+                    page.evaluate("(id) => window.__fkwa.markRead(id)", eff_id)
             except Exception as exc:
                 log.warning("[B%d] Deferred %s failed for %s: %s",
                             slot, action, phone, str(exc).splitlines()[0])
+    return did_any
 
 
 def _download_chat(page, chat: dict, ctx: dict) -> dict:
     """Stage 1 (runs on a Playwright browser thread):
     Open chat, read panel count, scan messages, download all media into tmp,
-    close side panels & chat, and hand off payload to background OCR/Save."""
+    close side panels & chat, and hand off payload to background post-processing."""
     row = {"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
            "phone": _fmt_phone(chat), "name": chat.get("pushname") or chat.get("title") or "",
            "status": "", "action": "none", "order_id": "", "folder": "", "reason": "",
            "method": "", "chat_id": chat["id"]}
+
+    amz = chat.get("_amazon")
+    if amz:
+        row.update(
+            order_id=amz["order_id"],
+            folder=amz["folder_name"],
+            buyer=amz["buyer"],
+            product=amz["product"],
+        )
 
     if chat.get("isGroup"):
         row.update(status="skipped", reason="Group / broadcast chat")
@@ -2176,7 +2928,7 @@ def _download_chat(page, chat: dict, ctx: dict) -> dict:
             log.warning("[B%d] %s: %s", ctx["slot"], row["phone"], a["problem"])
 
         # Close panels and chat right away so this browser is immediately free
-        # for the next chat (and deferred markUnread works cleanly later).
+        # for the next chat (and deferred markRead/markUnread/unarchive works cleanly).
         _close_side_panels(page)
         try:
             page.evaluate("(id) => window.__fkwa.close(id)", eff_id)
@@ -2213,11 +2965,75 @@ def _download_chat(page, chat: dict, ctx: dict) -> dict:
         raise
 
 
+def _post_process_amazon_chat(payload: dict, shared: dict) -> dict:
+    """Stage 2 for Amazon WhatsApp download (no OCR, no Flipkart_Orders_Report matching):
+    Save all downloaded media & documents directly into the matched order folder."""
+    dry_run: bool = shared["dry_run"]
+    row: dict = payload["row"]
+    files: list[dict] = payload["files"]
+    failed: list[str] = payload["failed"]
+    notes: list[str] = list(payload["notes"])
+    tmp: Path = payload["tmp"]
+    amz: dict = payload["chat"]["_amazon"]
+    folder: Path = amz["folder"]
+
+    try:
+        row.update(
+            order_id=amz["order_id"],
+            folder=folder.name,
+            buyer=amz["buyer"],
+            product=amz["product"],
+            id_source="folder phone number",
+            action="none (dry run)" if dry_run else "chat closed (amazon)",
+        )
+
+        if not folder.is_dir():
+            row.update(status="failed", reason=f"Order folder '{folder.name}' does not exist")
+            return row
+
+        if dry_run:
+            row.update(
+                status="matched",
+                reason=f"{len(files)} file(s) would be saved"
+                       + (f"; {'; '.join(notes)}" if notes else ""),
+            )
+            return row
+
+        folder_key = str(folder.resolve()).lower()
+        with shared["folder_locks_guard"]:
+            f_lock = shared["folder_locks"].setdefault(folder_key, threading.Lock())
+        with f_lock:
+            saver = FolderSaver(folder, clear=bool(files))
+            if saver.cleared:
+                log.info("%s: cleared %d existing item(s) in %s",
+                         row["phone"], saver.cleared, folder.name)
+            saved = already = 0
+            for f in files:
+                if saver.save(f["path"], f["name"], f["sha"]) == "saved":
+                    saved += 1
+                else:
+                    already += 1
+
+        row.update(saved=saved, already=already, failed=len(failed))
+        if not files:
+            notes.append("No media or documents found in chat")
+        if notes:
+            row.update(status="partial", reason="; ".join(notes))
+            return row
+        row.update(status="done", reason=f"{saved} saved")
+        return row
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _post_process_chat(payload: dict, shared: dict) -> dict:
-    """Stage 2 (runs on background post-processor threads):
-    Run full OCR on all customer files, match Order ID & Shipped date,
-    safely clear & move files (excluding detected order screenshots) into
-    the order folder, and queue WhatsApp action."""
+    """Stage 2 for Flipkart WhatsApp download (runs on background threads):
+    Run full OCR on all customer files (with automatic Pass 2 Deep Rescue if
+    Pass 1 finds no order ID), match Order ID & Shipped date, clear & move
+    files (excluding detected order screenshots) into the order folder, append
+    customer mobile number to folder name on 'done', move Customised Premium
+    4x6 folders into ship-4-6-image, and queue the exact WhatsApp chat action
+    (unarchive / read / unread)."""
     index: OrderIndex = shared["index"]
     dry_run: bool = shared["dry_run"]
     row: dict = payload["row"]
@@ -2237,19 +3053,23 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
                         else shared["fallback_action_q"])
         target_q.put((eff_id, action, row["phone"]))
 
-    def finish(status: str, reason: str = "", ok: bool = False) -> dict:
+    def finish(status: str, reason: str = "", wa_action: str = "read") -> dict:
         row["status"], row["reason"] = status, reason
         if dry_run:
             row["action"] = "none (dry run)"
-        elif ok and not UNARCHIVE_ON_SUCCESS:
-            # Chat was already closed in Stage 1 right after download.
-            row["action"] = "kept archived (unarchive off)"
-        elif ok:
-            queue_wa_action("unarchive")
-            row["action"] = "unarchived"
-        else:
+        elif wa_action == "unarchive":
+            if UNARCHIVE_ON_SUCCESS:
+                queue_wa_action("unarchive")
+                row["action"] = "unarchived"
+            else:
+                queue_wa_action("read")
+                row["action"] = "kept archived (unarchive off)"
+        elif wa_action == "unread":
             queue_wa_action("unread")
-            row["action"] = "marked unread"
+            row["action"] = "kept archived (marked unread)"
+        else:
+            queue_wa_action("read")
+            row["action"] = "kept archived (marked read)"
         return row
 
     try:
@@ -2291,6 +3111,38 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
                         for d in matched_ids:
                             shipped_by_id.setdefault(d, ship_date)
 
+            # Pass 2 (Deep Rescue): only runs on the rare chat where Pass 1 found 0 order IDs.
+            # Scans full-res contrast-enhanced + dark-mode inverted images (and falls back to
+            # own images if customer files still yield nothing).
+            if not finder.ids() and not own_ids:
+                rescue_targets = list(ocr_files)
+                for candidate_group, tag in (
+                    (rescue_targets, "customer"),
+                    ([f for f in files if f["own"] and _is_ocr_file(f)], "own"),
+                ):
+                    if not candidate_group or finder.ids():
+                        break
+                    log.info("%s: Pass 1 found no order ID — running Deep OCR Rescue on %d %s file(s)",
+                             row["phone"], len(candidate_group), tag)
+                    r_futures = [
+                        (f, pool.submit(_ocr_file, str(f["path"]), f["mime"], True))
+                        for f in candidate_group
+                    ]
+                    for f, fut in r_futures:
+                        try:
+                            lines, ship_date = fut.result()
+                        except Exception as exc:
+                            log.warning("Rescue OCR failed for %s: %s", f["name"], exc)
+                            continue
+                        if ship_date and not any_shipped:
+                            any_shipped = ship_date
+                        matched_ids = finder.add_ocr(lines, f["name"] + " [rescue]")
+                        if matched_ids:
+                            order_shots.add(f["path"])
+                            if ship_date:
+                                for d in matched_ids:
+                                    shipped_by_id.setdefault(d, ship_date)
+
             ids = finder.ids()
             known = [d for d in ids if finder.found[d]["known"]]
             if not ids and own_ids:
@@ -2299,8 +3151,12 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
             else:
                 row["id_source"] = "; ".join(f"OD{d}: {finder.sources(d)}" for d in ids)[:500]
 
+        # Failed: no order ID found -> keep archived, mark as read
         if not ids:
-            return finish("failed", "No Flipkart order id (OD…) found in screenshots or messages")
+            return finish("failed", "No Flipkart order id (OD…) found in screenshots or messages",
+                          wa_action="read")
+
+        # Failed: multiple order IDs found -> keep archived, mark as read
         if len(ids) > 1:
             row["order_id"] = " / ".join("OD" + d for d in ids)
             qty, prod = _lookup_qty_product(row["order_id"], index)
@@ -2311,43 +3167,58 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
                 reason += " | " + " / ".join(ship_parts)
             elif any_shipped:
                 reason += f" | Shipped {any_shipped}"
-            return finish("failed", reason)
+            return finish("failed", reason, wa_action="read")
 
         oid = ids[0]
         row["order_id"] = "OD" + oid
+
+        # Failed: order ID found but not in Flipkart_Orders_Report.txt-> keep archived, mark as unread
         if not known:
             reason = f"Order id not found in {REPORT_FILENAME}"
             ship_date = shipped_by_id.get(oid) or any_shipped
             if ship_date:
                 reason += f" | Shipped {ship_date}"
-            return finish("failed", reason)
+            return finish("failed", reason, wa_action="unread")
 
         entry = index.by_digits[oid]
-        row.update(buyer=entry["buyer_name"], quantity=entry["quantity"], product=entry["product"])
+        product_name = entry.get("product") or ""
+        row.update(buyer=entry["buyer_name"], quantity=entry["quantity"], product=product_name)
         folder = index.folder_for(oid)
         if folder is None:
             row["folder"] = entry["folder_key"]
-            return finish("failed", f"Order folder '{entry['folder_key']}' does not exist")
+            return finish("failed", f"Order folder '{entry['folder_key']}' does not exist",
+                          wa_action="unread")
         row["folder"] = folder.name
 
         files_to_save = [f for f in files if f["path"] not in order_shots]
         skipped_shots = len(files) - len(files_to_save)
+        is_4x6_order = _is_premium_4x6(product_name)
 
         if dry_run:
             extra = f" ({skipped_shots} order screenshot skipped)" if skipped_shots else ""
-            return finish("matched", f"{len(files_to_save)} file(s) would be saved{extra}"
-                          + (f"; {'; '.join(notes)}" if notes else ""))
+            move_note = (
+                f" -> would rename to {_premium_4x6_folder_name(folder.name)} "
+                f"and move to {PREMIUM_4X6_FOLDER_NAME}"
+                if is_4x6_order and files_to_save else ""
+            )
+            return finish("matched", f"{len(files_to_save)} file(s) would be saved{extra}{move_note}"
+                          + (f"; {'; '.join(notes)}" if notes else ""),
+                          wa_action="read")
 
-        # 5. Per-folder lock: prevent two parallel chats targeting the same order
-        #    folder from overwriting each other; clear existing files then save all
-        #    downloaded files EXCEPT the detected order ID screenshot(s).
-        folder_key = str(folder.resolve()).lower()
+        # 5. Per-order lock: clear existing files, save downloaded files EXCEPT
+        #    detected order ID screenshot(s), append mobile number on 'done',
+        #    and move Customised Premium 4x6 orders into sibling ship-4-6-image
+        #    as FLIPKART_<name>-4x6.
+        order_lock_key = oid
+        moved_4x6_name = ""
+        customer_files = [f for f in files if not f["own"]]
         with shared["folder_locks_guard"]:
-            f_lock = shared["folder_locks"].setdefault(folder_key, threading.Lock())
+            f_lock = shared["folder_locks"].setdefault(order_lock_key, threading.Lock())
         with f_lock:
-            prev_phone = shared["saved_folders"].get(folder_key)
+            prev_phone = shared["saved_folders"].get(order_lock_key)
             if prev_phone is not None:
-                return finish("failed", f"Order folder already populated by {prev_phone} in this run")
+                return finish("failed", f"Order folder already populated by {prev_phone} in this run",
+                              wa_action="unread")
             saver = FolderSaver(folder, clear=bool(files_to_save))
             if saver.cleared:
                 log.info("%s: cleared %d existing item(s) in %s",
@@ -2358,23 +3229,49 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
                     saved += 1
                 else:
                     already += 1
+
+            will_be_done = (
+                saved > 0
+                and not notes
+                and bool(customer_files)
+                and not all(f["path"] in order_shots for f in customer_files)
+            )
             if saved:
-                shared["saved_folders"][folder_key] = row["phone"]
+                shared["saved_folders"][order_lock_key] = row["phone"]
+                if will_be_done:
+                    folder = _append_mobile_to_folder(folder, row["phone"])
+                    row["folder"] = folder.name
+                    log.info("%s: appended mobile number to order folder -> %s",
+                             row["phone"], folder.name)
+                if is_4x6_order:
+                    with shared["move_lock"]:
+                        dest_folder = _move_to_4x6_folder(folder, index.base)
+                    moved_4x6_name = dest_folder.name
+                    row["folder"] = f"{PREMIUM_4X6_FOLDER_NAME}/{dest_folder.name}"
+                    log.info("%s: renamed & moved 4x6 order folder -> %s",
+                             row["phone"], dest_folder)
         row.update(saved=saved, already=already, failed=len(failed))
 
-        customer_files = [f for f in files if not f["own"]]
         if not customer_files:
             notes.append("Customer sent no photos or documents")
         elif all(f["path"] in order_shots for f in customer_files):
             notes.append("Only the order screenshot was sent — no photos")
+        elif saved == 0 and not notes:
+            notes.append("No files saved to order folder")
+
+        # Partial result -> keep archived, mark as read
         if notes:
-            return finish("partial", "; ".join(notes))
+            return finish("partial", "; ".join(notes), wa_action="read")
+
+        # Done & media saved -> UNARCHIVE the chat
         done_parts = [f"{saved} saved"]
         if skipped_shots:
             done_parts.append(f"{skipped_shots} order screenshot skipped")
         if already:
             done_parts.append(f"{already} already in folder")
-        return finish("done", ", ".join(done_parts), ok=True)
+        if moved_4x6_name:
+            done_parts.append(f"moved to {PREMIUM_4X6_FOLDER_NAME}/{moved_4x6_name}")
+        return finish("done", ", ".join(done_parts), wa_action="unarchive")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -2400,8 +3297,17 @@ def _open_whatsapp_on_slot(browser: WhatsAppBrowser, q, task_id: str,
 
 def _run_check(opts: dict, task_id: str):
     q = _get_q(task_id)
+    base: Path = opts["base"]
     n_browsers: int = opts["browsers"]
-    index = OrderIndex(opts["base"])
+    is_flipkart = (base / REPORT_FILENAME).is_file()
+    if is_flipkart:
+        index = OrderIndex(base)
+        order_count = len(index.by_digits)
+        folder_count = len(index.folders)
+    else:
+        amz_items = _scan_amazon_folders(base)
+        order_count = sum(1 for a in amz_items if a["phone"])
+        folder_count = len(amz_items)
 
     slot_results: dict[int, dict] = {}
     handles = []
@@ -2415,6 +3321,9 @@ def _run_check(opts: dict, task_id: str):
             _emit(q, stage="whatsapp", pct=60, done=False,
                   detail=f"{prefix}Logged in — waiting for chats to load…")
             archived = _wait_chat_list_stable(page, task_id)
+            if is_flipkart and _slot == 1:
+                _hydrate_archived_list(page, task_id)
+                archived = page.evaluate("() => window.__fkwa.archivedCount()")
             return {"ok": True, "me": st.get("me", ""), "archived": archived}
 
         handles.append((slot, *_get_browser_slot(slot).submit(_do_check)))
@@ -2438,13 +3347,15 @@ def _run_check(opts: dict, task_id: str):
         return
 
     primary = slot_results[ok_slots[0]]
+    mode_label = "Flipkart" if is_flipkart else "Amazon (by folder phone number)"
     _emit(q, stage="done", pct=100, done=True,
-          detail="WhatsApp is ready.",
+          detail=f"WhatsApp is ready ({mode_label} mode).",
           result={"kind": "check",
+                  "mode": "flipkart" if is_flipkart else "amazon",
                   "me": primary.get("me", ""),
                   "archived": primary.get("archived", 0),
-                  "orders": len(index.by_digits),
-                  "folders": len(index.folders),
+                  "orders": order_count,
+                  "folders": folder_count,
                   "browsers_ready": len(ok_slots),
                   "browsers_total": n_browsers})
 
@@ -2454,13 +3365,25 @@ def _run_automation(opts: dict, task_id: str):
     t0 = time.perf_counter()
     base: Path = opts["base"]
     n_browsers: int = opts["browsers"]
-    index = OrderIndex(base)
-    if not index.by_digits:
-        _emit(q, stage="error", pct=0, done=True,
-              error=f"No Flipkart order ids in {base / REPORT_FILENAME}.")
-        return
+    is_flipkart = (base / REPORT_FILENAME).is_file()
+    mode = "flipkart" if is_flipkart else "amazon"
+    run_id = datetime.now().strftime("run_%Y%m%d_%H%M%S")
 
-    _get_ocr_pool()
+    index = None
+    amazon_items: list[dict] = []
+    if is_flipkart:
+        index = OrderIndex(base)
+        if not index.by_digits:
+            _emit(q, stage="error", pct=0, done=True,
+                  error=f"No Flipkart order ids in {base / REPORT_FILENAME}.")
+            return
+        _get_ocr_pool()
+    else:
+        amazon_items = _scan_amazon_folders(base)
+        if not amazon_items:
+            _emit(q, stage="error", pct=0, done=True,
+                  error=f"No order folders found in {base}.")
+            return
 
     chat_q: queue.Queue = queue.Queue()
     post_q: queue.Queue = queue.Queue(maxsize=max(4, n_browsers * 2))
@@ -2491,6 +3414,7 @@ def _run_automation(opts: dict, task_id: str):
     }
 
     shared = {
+        "mode": mode,
         "index": index,
         "dry_run": opts["dry_run"],
         "action_queues": action_queues,
@@ -2500,11 +3424,13 @@ def _run_automation(opts: dict, task_id: str):
         "folder_locks_guard": threading.Lock(),
         "folder_locks": {},
         "saved_folders": {},
+        "move_lock": threading.Lock(),
     }
 
     def record_row(row: dict):
         if row["status"] == "stopped":
             return
+        row["run_id"] = run_id
         with report_lock:
             counts[row["status"]] = counts.get(row["status"], 0) + 1
             meta["media_saved"] += int(row.get("saved") or 0)
@@ -2520,11 +3446,12 @@ def _run_automation(opts: dict, task_id: str):
                 log.warning("Report write failed: %s", exc)
         log.info("%s -> %s %s %s", row["phone"], row["status"], row.get("folder", ""), row["reason"])
         pct = 5 + int(done_n / total_n * 94)
+        queue_note = f" | OCR queue: {post_q.qsize()}" if is_flipkart else ""
         _emit(q, stage="chat", pct=pct, done=False,
-              detail=f"Completed {done_n}/{meta['total']} ({row['phone']}: {row['status']}) | OCR queue: {post_q.qsize()}",
+              detail=f"Completed {done_n}/{meta['total']} ({row['phone']}: {row['status']}){queue_note}",
               chat=row)
 
-    # Background post-processing threads (full OCR on all customer files + save + CSV)
+    # Background post-processing threads (Flipkart: OCR + Save; Amazon: direct Save)
     n_post = max(2, min(4, n_browsers))
 
     def post_worker():
@@ -2534,15 +3461,22 @@ def _run_automation(opts: dict, task_id: str):
                 post_q.task_done()
                 break
             try:
-                row = _post_process_chat(payload, shared)
+                if payload["chat"].get("_amazon"):
+                    row = _post_process_amazon_chat(payload, shared)
+                else:
+                    row = _post_process_chat(payload, shared)
                 record_row(row)
             except Exception as exc:
                 log.exception("Post-processing failed for %s", payload.get("row", {}).get("phone"))
                 r = payload.get("row") or {}
-                r.update(status="error",
-                         reason=str(exc).splitlines()[0][:300] if str(exc) else repr(exc),
-                         action="marked unread" if not opts["dry_run"] else "none (dry run)")
-                if not opts["dry_run"] and payload.get("eff_id"):
+                r.update(
+                    status="error",
+                    reason=str(exc).splitlines()[0][:300] if str(exc) else repr(exc),
+                    action=("none (dry run)" if opts["dry_run"]
+                            else ("chat closed (amazon)" if not is_flipkart
+                                  else "kept archived (marked unread)")),
+                )
+                if is_flipkart and not opts["dry_run"] and payload.get("eff_id"):
                     fallback_action_q.put((payload["eff_id"], "unread", r.get("phone", "")))
                 record_row(r)
             finally:
@@ -2613,7 +3547,7 @@ def _run_automation(opts: dict, task_id: str):
                 meta["ready_count"] += 1
             mark_init_done(slot)
 
-            # First ready slot stabilizes and snapshots the archived chat list once
+            # First ready slot stabilizes and populates the work queue once
             need_list = False
             with list_lock:
                 if not meta["list_populated"]:
@@ -2624,24 +3558,100 @@ def _run_automation(opts: dict, task_id: str):
                 _emit(q, stage="whatsapp", pct=3, done=False,
                       detail=f"{prefix}Waiting for chats to finish loading…")
                 _wait_chat_list_stable(page, task_id)
-                chats = page.evaluate("() => window.__fkwa.listArchived()")
-                already_done = 0
-                if not opts["reprocess"]:
-                    processed = _processed_chats(base)
-                    before = len(chats)
-                    chats = [c for c in chats if not (_chat_keys(c) & processed)]
-                    already_done = before - len(chats)
-                if opts["limit"] > 0:
-                    chats = chats[:opts["limit"]]
-                meta["total"] = len(chats)
-                meta["already_done"] = already_done
-                for idx, c in enumerate(chats):
-                    chat_q.put((idx, c, 0))
-                _emit(q, stage="chats", pct=5, done=False, total=len(chats),
-                      detail=f"{len(chats)} archived chat(s) to process across {n_browsers} browser(s) "
-                             f"(bottom of the list first)"
-                             + (f", {already_done} skipped — already in the report" if already_done else "")
-                             + "…")
+
+                if is_flipkart:
+                    # ── Flipkart Mode: hydrate & list all archived chats ──
+                    _emit(q, stage="whatsapp", pct=4, done=False,
+                          detail=f"{prefix}Scrolling archived list to load all chats…")
+                    _hydrate_archived_list(page, task_id)
+                    chats = page.evaluate("() => window.__fkwa.listArchived()")
+                    already_done = 0
+                    if not opts["reprocess"]:
+                        processed = _processed_chats(base)
+                        before = len(chats)
+                        chats = [c for c in chats if not (_chat_keys(c) & processed)]
+                        already_done = before - len(chats)
+                    if opts["limit"] > 0:
+                        chats = chats[:opts["limit"]]
+                    meta["total"] = len(chats)
+                    meta["already_done"] = already_done
+                    for idx, c in enumerate(chats):
+                        chat_q.put((idx, c, 0))
+                    _emit(q, stage="chats", pct=5, done=False, total=len(chats),
+                          detail=f"{len(chats)} archived chat(s) to process across {n_browsers} browser(s) "
+                                 f"(bottom of the list first)"
+                                 + (f", {already_done} skipped — already in the report" if already_done else "")
+                                 + "…")
+                else:
+                    # ── Amazon Mode: resolve folder phone numbers directly ──
+                    pending = list(amazon_items)
+                    already_done = 0
+                    if not opts["reprocess"]:
+                        done_folders = _processed_amazon_folders(base)
+                        before = len(pending)
+                        pending = [a for a in pending if a["folder_name"].lower() not in done_folders]
+                        already_done = before - len(pending)
+                    if opts["limit"] > 0:
+                        pending = pending[:opts["limit"]]
+                    meta["total"] = len(pending)
+                    meta["already_done"] = already_done
+
+                    phones_to_find = sorted({a["phone"] for a in pending if a["phone"]})
+                    _emit(q, stage="whatsapp", pct=4, done=False,
+                          detail=f"{prefix}Amazon mode: matching {len(phones_to_find)} phone number(s) in WhatsApp…")
+                    resolved_map = (
+                        page.evaluate("(ps) => window.__fkwa.findChatsByPhones(ps)", phones_to_find)
+                        if phones_to_find else {}
+                    ) or {}
+
+                    queued_count = 0
+                    for idx, item in enumerate(pending):
+                        if not item["phone"]:
+                            record_row({
+                                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "phone": item["buyer"],
+                                "name": item["buyer"],
+                                "status": "skipped",
+                                "action": "none",
+                                "order_id": item["order_id"],
+                                "folder": item["folder_name"],
+                                "buyer": item["buyer"],
+                                "product": item["product"],
+                                "reason": "No mobile number found in folder name",
+                                "method": "",
+                                "chat_id": "",
+                            })
+                            continue
+
+                        found_chat = resolved_map.get(item["phone"])
+                        if not found_chat:
+                            record_row({
+                                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "phone": "+" + item["phone"],
+                                "name": item["buyer"],
+                                "status": "failed",
+                                "action": "none",
+                                "order_id": item["order_id"],
+                                "folder": item["folder_name"],
+                                "buyer": item["buyer"],
+                                "product": item["product"],
+                                "reason": f"No WhatsApp chat found for mobile number {item['phone']}",
+                                "method": "",
+                                "chat_id": "",
+                            })
+                            continue
+
+                        chat_entry = dict(found_chat)
+                        chat_entry["_amazon"] = item
+                        chat_q.put((idx, chat_entry, 0))
+                        queued_count += 1
+
+                    _emit(q, stage="chats", pct=5, done=False, total=len(pending),
+                          detail=f"Amazon mode: {queued_count}/{len(pending)} order folder(s) matched in WhatsApp "
+                                 f"across {n_browsers} browser(s)"
+                                 + (f", {already_done} skipped — already in the report" if already_done else "")
+                                 + "…")
+
                 list_ready_evt.set()
             else:
                 _wait_chat_list_stable(page, task_id, max_wait=15.0)
@@ -2654,7 +3664,8 @@ def _run_automation(opts: dict, task_id: str):
                         or chats_since_recycle >= RECYCLE_AFTER_CHATS
                         or files_since_recycle >= RECYCLE_AFTER_FILES):
                     if not tab_crashed[0]:
-                        _drain_actions(page, action_queues[slot], fallback_action_q, slot)
+                        if _drain_actions(page, action_queues[slot], fallback_action_q, slot):
+                            _ui_wait(page, 1000)
                     reason_tag = "recovering from tab crash" if tab_crashed[0] else "clearing browser memory"
                     _emit(q, stage="whatsapp", pct=5, done=False,
                           detail=f"{prefix}{reason_tag}…")
@@ -2711,18 +3722,23 @@ def _run_automation(opts: dict, task_id: str):
                         continue
 
                     log.exception("[B%d] Chat %s failed", slot, chat.get("id"))
+                    amz = chat.get("_amazon")
                     err_row = {
                         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         "phone": phone,
                         "name": chat.get("pushname") or chat.get("title") or "",
                         "status": "error", "action": "none", "chat_id": chat["id"],
+                        "order_id": amz["order_id"] if amz else "",
+                        "folder": amz["folder_name"] if amz else "",
+                        "buyer": amz["buyer"] if amz else "",
+                        "product": amz["product"] if amz else "",
                         "reason": str(exc).splitlines()[0][:300] if str(exc) else repr(exc),
                     }
-                    if not opts["dry_run"] and not tab_crashed[0]:
+                    if is_flipkart and not opts["dry_run"] and not tab_crashed[0]:
                         try:
                             _close_side_panels(page)
                             page.evaluate("(id) => window.__fkwa.markUnread(id)", chat["id"])
-                            err_row["action"] = "marked unread"
+                            err_row["action"] = "kept archived (marked unread)"
                         except Exception:
                             pass
                     record_row(err_row)
@@ -2737,7 +3753,7 @@ def _run_automation(opts: dict, task_id: str):
                 elif out["kind"] == "stopped":
                     break
                 else:
-                    # Hand off to background OCR/Save threads (bounded backpressure)
+                    # Hand off to background post-processing threads (bounded backpressure)
                     while True:
                         try:
                             post_q.put(out, timeout=0.5)
@@ -2746,7 +3762,7 @@ def _run_automation(opts: dict, task_id: str):
                             _drain_actions(page, action_queues[slot], fallback_action_q, slot)
 
             # Signal this browser finished producing chats, then stay alive to
-            # drain deferred markUnread/unarchive actions until OCR threads finish.
+            # drain deferred markRead/markUnread/unarchive actions until post threads finish.
             mark_producer_finished(slot)
             while not consumers_done_evt.is_set():
                 if page is None or page.is_closed() or tab_crashed[0]:
@@ -2754,7 +3770,8 @@ def _run_automation(opts: dict, task_id: str):
                 _drain_actions(page, action_queues[slot], fallback_action_q, slot)
                 _ui_wait(page, 150)
             if page is not None and not page.is_closed() and not tab_crashed[0]:
-                _drain_actions(page, action_queues[slot], fallback_action_q, slot)
+                if _drain_actions(page, action_queues[slot], fallback_action_q, slot):
+                    _ui_wait(page, 1000)
         finally:
             mark_init_done(slot)
             mark_producer_finished(slot)
@@ -2780,7 +3797,7 @@ def _run_automation(opts: dict, task_id: str):
 
         slot_handles.append((slot, *_get_browser_slot(slot).submit(_runner)))
 
-    # Wait for all OCR/Save background threads to finish once all producers end
+    # Wait for all post-processing threads to finish once all producers end
     for pt in post_threads:
         pt.join()
     consumers_done_evt.set()
@@ -2803,11 +3820,12 @@ def _run_automation(opts: dict, task_id: str):
 
     elapsed = round(time.perf_counter() - t0, 1)
     result = {
-        "kind": "run", "total": meta["total"], "processed": len(rows),
+        "kind": "run", "mode": mode, "run_id": run_id, "total": meta["total"], "processed": len(rows),
         "media_saved": meta["media_saved"], "elapsed": elapsed,
         "dry_run": opts["dry_run"], "already_done": meta["already_done"],
         "method": opts["method"], "fallback_enabled": opts["fallback"],
-        "unarchive_enabled": UNARCHIVE_ON_SUCCESS, "browsers": n_browsers,
+        "unarchive_enabled": UNARCHIVE_ON_SUCCESS if is_flipkart else False,
+        "browsers": n_browsers,
         "used_ui": used["ui"], "used_wpp": used["wpp"], "used_fallback": used["fallback"],
         "report": str(meta["report_path"] or base / CHAT_REPORT_FILENAME), **counts,
     }
@@ -2859,10 +3877,16 @@ def _start(kind: str):
     base = Path(os.path.normpath(base_str))
     if not base.is_dir():
         return jsonify({"error": f"Folder not found: {base_str}"}), 400
-    if not (base / REPORT_FILENAME).is_file():
-        return jsonify({"error": f"{REPORT_FILENAME} not found in {base}."}), 400
     if not WA_JS_PATH.is_file():
         return jsonify({"error": f"WA-JS library missing: {WA_JS_PATH}"}), 500
+
+    is_flipkart = (base / REPORT_FILENAME).is_file()
+    mode = "flipkart" if is_flipkart else "amazon"
+    if not is_flipkart and not _scan_amazon_folders(base):
+        return jsonify({
+            "error": f"{REPORT_FILENAME} not found and no Amazon order folders exist in {base}."
+        }), 400
+
     try:
         limit = max(0, int(data.get("limit") or 0))
     except (TypeError, ValueError):
@@ -2873,7 +3897,7 @@ def _start(kind: str):
         browsers = DEFAULT_BROWSER_WORKERS
     browsers = max(1, min(MAX_BROWSER_WORKERS, browsers))
 
-    opts = {"base": base, "dry_run": bool(data.get("dry_run")),
+    opts = {"base": base, "mode": mode, "dry_run": bool(data.get("dry_run")),
             "method": "wpp" if data.get("method") == "wpp" else "ui",
             "fallback": data.get("fallback", True) is not False,
             "reprocess": bool(data.get("reprocess")), "limit": limit,
@@ -2887,7 +3911,7 @@ def _start(kind: str):
     _new_q(task_id)
     _ensure_worker()
     _jobs.put((kind, opts, task_id))
-    return jsonify({"task_id": task_id, "base_folder": str(base), "browsers": browsers})
+    return jsonify({"task_id": task_id, "base_folder": str(base), "browsers": browsers, "mode": mode})
 
 
 @flipkart_whatsapp_bp.route("/flipkart-whatsapp/config", methods=["GET"])
@@ -2947,7 +3971,7 @@ def fkwa_stop(task_id: str):
 @flipkart_whatsapp_bp.route("/flipkart-whatsapp/report", methods=["POST"])
 def fkwa_report():
     """Load WhatsAppMediaReport.csv from the base folder and enrich with
-    Quantity / Product from FlipkartReport.txt."""
+    Quantity / Product from Flipkart_Orders_Report.txt(when present)."""
     data = request.get_json(silent=True) or {}
     base_str = (data.get("base_folder") or "").strip()
     if not base_str:
@@ -2968,6 +3992,7 @@ def fkwa_report():
             log.warning("Could not read %s: %s", REPORT_FILENAME, exc)
 
     rows: list[dict] = []
+    run_ids: list[str] = []
     counts = {"done": 0, "partial": 0, "failed": 0, "matched": 0, "skipped": 0, "error": 0}
     media_saved = 0
     try:
@@ -2991,6 +4016,10 @@ def fkwa_report():
                     counts[st] += 1
                 if isinstance(r.get("saved"), int):
                     media_saved += r["saved"]
+                rid = r.get("run_id") or "previous"
+                r["run_id"] = rid
+                if rid not in run_ids:
+                    run_ids.append(rid)
                 rows.append(r)
     except (OSError, csv.Error) as exc:
         return jsonify({"error": f"Failed to read {CHAT_REPORT_FILENAME}: {exc}"}), 500
@@ -3000,5 +4029,7 @@ def fkwa_report():
         "total": len(rows),
         "media_saved": media_saved,
         "counts": counts,
+        "run_ids": run_ids,
+        "latest_run_id": run_ids[-1] if run_ids else "",
         "rows": rows,
     })
