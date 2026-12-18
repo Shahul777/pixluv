@@ -5076,8 +5076,10 @@ $searchId.addEventListener('keydown', function (e) {
 
   var _scanId = null;
   var _sel = {};       // fid -> true
-  var _flat = [];      // [{id, name, folder, cellEl}] in display order
+  var _flat = [];      // [{id, name, folder, cellEl, loaded}] in display order
   var _lbIdx = -1;
+  var _prefetchGen = 0;
+  var _lbPreloadCache = {};
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -5121,7 +5123,8 @@ $searchId.addEventListener('keydown', function (e) {
     var shipFolder = shipSel ? shipSel.value : '';
     if (!shipFolder) { alert('Select a ship folder first.'); return; }
 
-    _scanId = null; _sel = {}; _flat = [];
+    _prefetchGen++;
+    _scanId = null; _sel = {}; _flat = []; _lbPreloadCache = {};
     $groups.innerHTML = '';
     $empty.style.display = 'none';
     $shipName.textContent = 'Photo Gallery';
@@ -5193,11 +5196,11 @@ head.innerHTML = meta;
 
 
         var im = document.createElement('img');
-        im.loading = 'lazy';
+        var isEager = _flat.length < 36;
+        im.loading = isEager ? 'eager' : 'lazy';
+        if (_flat.length < 18 && 'fetchPriority' in im) im.fetchPriority = 'high';
         im.decoding = 'async';
-        im.src = thumbUrl(f.id, false);
         im.alt = f.name;
-        im.onerror = function () { cell.classList.add('gone'); };
         cell.appendChild(im);
 
         var zoom = document.createElement('button');
@@ -5211,7 +5214,10 @@ head.innerHTML = meta;
         nm.textContent = f.name;
         cell.appendChild(nm);
 
-        var rec = { id: f.id, name: f.name, folder: o.folder, cellEl: cell };
+        var rec = { id: f.id, name: f.name, folder: o.folder, cellEl: cell, loaded: false };
+        im.onload = function () { rec.loaded = true; };
+        im.onerror = function () { rec.loaded = true; cell.classList.add('gone'); };
+        im.src = thumbUrl(f.id, false);
         _flat.push(rec);
         var myIndex = _flat.length - 1;
 
@@ -5239,6 +5245,45 @@ head.innerHTML = meta;
     });
 
     $groups.appendChild(frag);
+    startThumbPrefetch();
+  }
+
+  // Quietly warm remaining lazy thumbnails in browser cache (concurrency 4)
+  function startThumbPrefetch() {
+    var gen = ++_prefetchGen;
+    var scan = _scanId;
+    if (!scan || _flat.length <= 36) return;
+    var cursor = 36;
+    var workers = 4;
+
+    function nextItem() {
+      while (cursor < _flat.length) {
+        var r = _flat[cursor++];
+        if (!r.loaded && !r.cellEl.classList.contains('gone')) return r;
+      }
+      return null;
+    }
+
+    function runWorker() {
+      if (gen !== _prefetchGen || _scanId !== scan || $overlay.style.display === 'none') return;
+      if ($lb.style.display !== 'none') {
+        setTimeout(runWorker, 200);
+        return;
+      }
+      var r = nextItem();
+      if (!r) return;
+      var pre = new Image();
+      pre.onload = pre.onerror = function () {
+        r.loaded = true;
+        runWorker();
+      };
+      pre.src = thumbUrl(r.id, false);
+    }
+
+    setTimeout(function () {
+      if (gen !== _prefetchGen || _scanId !== scan) return;
+      for (var w = 0; w < workers; w++) runWorker();
+    }, 120);
   }
 
   // --- Selection controls ---
@@ -5296,6 +5341,18 @@ head.innerHTML = meta;
   });
 
   // --- Lightbox ---
+  function preloadLightbox(idx) {
+    if (!_scanId || !_flat.length) return;
+    var targets = [(idx + 1) % _flat.length, (idx - 1 + _flat.length) % _flat.length];
+    targets.forEach(function (ti) {
+      var item = _flat[ti];
+      if (!item || _lbPreloadCache[item.id]) return;
+      var pre = new Image();
+      pre.src = thumbUrl(item.id, true);
+      _lbPreloadCache[item.id] = pre;
+    });
+  }
+
   function openLightbox(idx) {
     if (idx < 0 || idx >= _flat.length) return;
     _lbIdx = idx;
@@ -5305,6 +5362,7 @@ head.innerHTML = meta;
                           ' (' + (idx + 1) + ' of ' + _flat.length + ')';
     $lbToggle.textContent = _sel[r.id] ? 'Unselect' : 'Select';
     $lb.style.display = 'flex';
+    preloadLightbox(idx);
   }
   function closeLightbox() { $lb.style.display = 'none'; _lbIdx = -1; }
   function stepLightbox(d) {
@@ -5328,10 +5386,15 @@ head.innerHTML = meta;
 
   // --- Close gallery ---
   function closeGallery() {
+    _prefetchGen++;
+    if (_scanId) {
+      fetch('/polaroid/gallery-close/' + encodeURIComponent(_scanId), { method: 'POST' })
+        .catch(function () {});
+    }
     closeLightbox();
     $overlay.style.display = 'none';
     $groups.innerHTML = '';
-    _flat = []; _sel = {}; _scanId = null;
+    _flat = []; _sel = {}; _scanId = null; _lbPreloadCache = {};
     refreshSelUI();
   }
   $closeBtn.addEventListener('click', closeGallery);

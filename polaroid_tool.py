@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import shutil
@@ -23,7 +24,7 @@ from flipkart_orders import read_report_entries as read_flipkart_report
 import uuid
 
 # --- Import image-placement engine from imageplacer.py ---
-from imageplacer import (LAYOUTS, SUPPORTED_EXTENSIONS, generate_pdf,generate_poster_pdf,prepare_preview,PAGE_W,PAGE_H,lower_thread_priority)
+from imageplacer import (LAYOUTS, SUPPORTED_EXTENSIONS, generate_pdf,generate_poster_pdf,prepare_preview,PAGE_W,PAGE_H,lower_thread_priority,_open_image,_flatten_alpha)
 
 polaroid_bp = Blueprint("polaroid", __name__)
 log = logging.getLogger("polaroid")
@@ -1867,31 +1868,53 @@ os.makedirs(_THUMB_DIR, exist_ok=True)
 _THUMB_PX = 360     # grid tile longest edge
 _FULL_PX = 1600     # lightbox longest edge
 
+_GALLERY_WORKERS = min(8, max(2, os.cpu_count() or 4))
+_gallery_prewarm_executor = ThreadPoolExecutor(
+    max_workers=_GALLERY_WORKERS,
+    thread_name_prefix="gal-warm",
+    initializer=lower_thread_priority,
+)
+_thumb_inflight_lock = threading.Lock()
+_thumb_inflight: dict[str, threading.Event] = {}
+
 
 def _gallery_prune_locked() -> None:
     now = time.time()
     for sid in [s for s, v in _gallery_sessions.items()
                 if now - v["created"] > _GALLERY_TTL]:
-        _gallery_sessions.pop(sid, None)
+        sess = _gallery_sessions.pop(sid, None)
+        if sess and sess.get("cancel"):
+            sess["cancel"].set()
     while len(_gallery_sessions) > _GALLERY_MAX_SESSIONS:
         oldest = min(_gallery_sessions, key=lambda k: _gallery_sessions[k]["created"])
-        _gallery_sessions.pop(oldest, None)
+        sess = _gallery_sessions.pop(oldest, None)
+        if sess and sess.get("cancel"):
+            sess["cancel"].set()
 
 
 def _gallery_resolve(scan_id: str, fid: str) -> Path | None:
     """Map an opaque file id back to its path, rejecting anything outside the scan root."""
+    resolved, _ = _gallery_resolve_with_stat(scan_id, fid)
+    return resolved
+
+
+def _gallery_resolve_with_stat(scan_id: str, fid: str) -> tuple[Path | None, tuple[int, int] | None]:
+    """Resolve file path and cached (mtime_ns, size) for a scan item."""
     with _gallery_lock:
         sess = _gallery_sessions.get(scan_id)
         raw = sess["files"].get(fid) if sess else None
+        stat_info = sess.get("stats", {}).get(fid) if sess else None
+        root_resolved = sess.get("resolved_root") if sess else None
         root = sess["root"] if sess else None
     if not raw:
-        return None
+        return None, None
     p = Path(raw)
     try:
-        p.resolve().relative_to(Path(root).resolve())
+        base_resolved = Path(root_resolved) if root_resolved else Path(root).resolve()
+        p.resolve().relative_to(base_resolved)
     except (ValueError, OSError):
-        return None
-    return p
+        return None, None
+    return p, stat_info
 
 def _norm_name(value: str) -> str:
     """Lower-case and strip every non-alphanumeric char, for buyer-name matching."""
@@ -1949,27 +1972,107 @@ def _flipkart_match(index: dict, folder_name: str) -> dict | None:
                                  or folder_buyer.startswith(report_buyer)):
                 return c
     return None
-def _gallery_preview(src: Path, max_px: int) -> str | None:
-    """Return a cached downscaled JPEG for `src`, generating it on first use."""
-    try:
-        st = src.stat()
-    except OSError:
+def _gallery_thumb_cache_path(src: Path, max_px: int,
+                              stat_info: tuple[int, int] | None = None) -> str | None:
+    """Compute a deterministic cache file path that survives server restarts."""
+    if stat_info is not None:
+        mtime_ns, fsize = stat_info
+    else:
+        try:
+            st = src.stat()
+            mtime_ns, fsize = st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+    raw_key = f"{src}|{mtime_ns}|{fsize}|{max_px}".encode("utf-8", errors="surrogateescape")
+    digest = hashlib.blake2b(raw_key, digest_size=12).hexdigest()
+    return os.path.join(_THUMB_DIR, f"{digest}_{max_px}.jpg")
+
+
+def _gallery_preview(src: Path, max_px: int,
+                     stat_info: tuple[int, int] | None = None) -> str | None:
+    """Return a cached downscaled JPEG for `src`, generating it fast & safely."""
+    cache_path = _gallery_thumb_cache_path(src, max_px, stat_info=stat_info)
+    if cache_path is None:
         return None
-    key = f"{abs(hash((str(src.resolve()), int(st.st_mtime), st.st_size)))}_{max_px}.jpg"
-    cache_path = os.path.join(_THUMB_DIR, key)
-    if os.path.exists(cache_path):
+    if os.path.isfile(cache_path):
         return cache_path
+
+    # Deduplicate concurrent requests/pre-warms for the exact same thumbnail
+    owner = False
+    with _thumb_inflight_lock:
+        if os.path.isfile(cache_path):
+            return cache_path
+        evt = _thumb_inflight.get(cache_path)
+        if evt is None:
+            evt = threading.Event()
+            _thumb_inflight[cache_path] = evt
+            owner = True
+
+    if not owner:
+        evt.wait(timeout=30)
+        return cache_path if os.path.isfile(cache_path) else None
+
+    tmp_path = f"{cache_path}.{threading.get_ident()}.tmp"
     try:
-        img = Image.open(src)
-        img = ImageOps.exif_transpose(img)
-        if img.mode != "RGB":
-            img = img.convert("RGB")
-        img.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
-        img.save(cache_path, "JPEG", quality=72, optimize=True)
+        with _open_image(str(src)) as img:
+            # Fast libjpeg DCT downscale decode before full pixel load
+            if getattr(img, "format", None) == "JPEG":
+                draft_px = max_px if max_px <= _THUMB_PX else int(max_px * 0.75)
+                img.draft("RGB", (draft_px, draft_px))
+            img = ImageOps.exif_transpose(img)
+            img = _flatten_alpha(img)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            resample = (Image.Resampling.BILINEAR if max_px <= _THUMB_PX
+                        else Image.Resampling.BICUBIC)
+            img.thumbnail((max_px, max_px), resample)
+            quality = 75 if max_px <= _THUMB_PX else 85
+            img.save(tmp_path, "JPEG", quality=quality)
+        os.replace(tmp_path, cache_path)
         return cache_path
     except Exception as exc:
         log.warning("Gallery preview failed for %s: %s", src, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
         return None
+    finally:
+        with _thumb_inflight_lock:
+            _thumb_inflight.pop(cache_path, None)
+        evt.set()
+
+
+def _start_gallery_prewarm(scan_id: str, items: list[tuple[Path, tuple[int, int]]],
+                           cancel_evt: threading.Event) -> None:
+    """Pre-generate grid thumbnails in parallel in display order."""
+    if not items:
+        return
+
+    def _warm_one(src: Path, stat_info: tuple[int, int]) -> None:
+        if cancel_evt.is_set():
+            return
+        _gallery_preview(src, _THUMB_PX, stat_info=stat_info)
+
+    def _coordinator() -> None:
+        batch_size = _GALLERY_WORKERS * 4
+        for i in range(0, len(items), batch_size):
+            if cancel_evt.is_set():
+                break
+            batch = items[i:i + batch_size]
+            futs = [_gallery_prewarm_executor.submit(_warm_one, src, st_info)
+                    for src, st_info in batch]
+            for fut in futs:
+                if cancel_evt.is_set():
+                    break
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+
+    threading.Thread(target=_coordinator, daemon=True,
+                     name=f"gal-prewarm-{scan_id[:8]}").start()
 
 
 @polaroid_bp.route("/polaroid/gallery-scan", methods=["POST"])
@@ -1985,49 +2088,71 @@ def gallery_scan():
         return jsonify({"error": f"Folder not found: {ship_folder}"}), 400
 
     scan_id = uuid.uuid4().hex
+    resolved_root = str(root.resolve())
     files: dict[str, str] = {}
+    stats_map: dict[str, tuple[int, int]] = {}
+    prewarm_items: list[tuple[Path, tuple[int, int]]] = []
     orders: list[dict] = []
     report_index = _flipkart_report_index(root)
 
     try:
-        order_dirs = [d for d in sorted(root.iterdir(), key=lambda x: x.name.lower())
-                      if d.is_dir() and d.name.lower() != "whatsapp"]
+        order_dirs = [
+            Path(entry.path)
+            for entry in sorted(os.scandir(root), key=lambda e: e.name.lower())
+            if entry.is_dir() and entry.name.lower() != "whatsapp"
+        ]
     except OSError as exc:
         return jsonify({"error": f"Cannot read folder: {exc}"}), 400
 
     for d in order_dirs:
         try:
-            imgs = natsorted([f for f in d.iterdir() if _is_image_file(f)],
-                             key=lambda x: x.name.lower())
+            img_entries = natsorted(
+                [e for e in os.scandir(d)
+                 if e.is_file() and os.path.splitext(e.name)[1].lower() in _IMAGE_EXTS],
+                key=lambda e: e.name.lower(),
+            )
         except OSError:
             continue
-        if not imgs:
+        if not img_entries:
             continue
         entries = []
-        for f in imgs:
+        for entry in img_entries:
             fid = uuid.uuid4().hex[:16]
-            files[fid] = str(f)
+            fpath = Path(entry.path)
+            files[fid] = entry.path
             try:
-                size = f.stat().st_size
+                st = entry.stat()
+                size = st.st_size
+                stat_info = (st.st_mtime_ns, st.st_size)
+                stats_map[fid] = stat_info
+                prewarm_items.append((fpath, stat_info))
             except OSError:
                 size = 0
-            entries.append({"id": fid, "name": f.name, "size": size})
-        entry = _flipkart_match(report_index, d.name)
+            entries.append({"id": fid, "name": entry.name, "size": size})
+        entry_meta = _flipkart_match(report_index, d.name)
         orders.append({
             "folder": d.name,
             "order_id": _extract_order_id(d.name) or "",
             "count": len(entries),
-            "buyer_name": (entry or {}).get("buyer_name", ""),
-            "quantity": (entry or {}).get("quantity", ""),
-            "product": (entry or {}).get("product", ""),
+            "buyer_name": (entry_meta or {}).get("buyer_name", ""),
+            "quantity": (entry_meta or {}).get("quantity", ""),
+            "product": (entry_meta or {}).get("product", ""),
             "files": entries,
         })
 
+    cancel_evt = threading.Event()
     with _gallery_lock:
         _gallery_sessions[scan_id] = {
-            "root": str(root), "files": files, "created": time.time(),
+            "root": str(root),
+            "resolved_root": resolved_root,
+            "files": files,
+            "stats": stats_map,
+            "cancel": cancel_evt,
+            "created": time.time(),
         }
         _gallery_prune_locked()
+
+    _start_gallery_prewarm(scan_id, prewarm_items, cancel_evt)
 
     return jsonify({
         "scan_id": scan_id,
@@ -2039,16 +2164,26 @@ def gallery_scan():
     })
 
 
+@polaroid_bp.route("/polaroid/gallery-close/<scan_id>", methods=["POST"])
+def gallery_close(scan_id: str):
+    """Cancel background thumbnail pre-warming when the user closes Gallery."""
+    with _gallery_lock:
+        sess = _gallery_sessions.get(scan_id)
+        if sess and sess.get("cancel"):
+            sess["cancel"].set()
+    return jsonify({"ok": True})
+
+
 @polaroid_bp.route("/polaroid/gallery-thumb/<scan_id>/<fid>")
 def gallery_thumb(scan_id: str, fid: str):
-    src = _gallery_resolve(scan_id, fid)
+    src, stat_info = _gallery_resolve_with_stat(scan_id, fid)
     if src is None or not src.is_file():
         return jsonify({"error": "Not found"}), 404
     size = _FULL_PX if request.args.get("full") == "1" else _THUMB_PX
-    out = _gallery_preview(src, size)
+    out = _gallery_preview(src, size, stat_info=stat_info)
     if out is None:
         return jsonify({"error": "Preview failed"}), 500
-    return send_file(out, mimetype="image/jpeg", conditional=True)
+    return send_file(out, mimetype="image/jpeg", conditional=True, max_age=3600)
 
 
 @polaroid_bp.route("/polaroid/gallery-delete", methods=["POST"])
@@ -2081,6 +2216,7 @@ def gallery_delete():
             if sess:
                 for fid in deleted:
                     sess["files"].pop(fid, None)
+                    sess.get("stats", {}).pop(fid, None)
             log_activity("polaroid", "gallery_delete", f"{len(deleted)} photo(s)")
 
     return jsonify({"ok": True, "deleted": deleted,
