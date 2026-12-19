@@ -57,7 +57,7 @@ OCR_MAX_WIDTH = 900         # Pass 1 width (fast + readable)
 OCR_TILE_HEIGHT = 1200      # Tile tall phone screenshots so detector never crushes width
 OCR_WORKERS = max(4, min(6, (os.cpu_count() or 8) // 2))
 MAX_BROWSER_WORKERS = 3
-DEFAULT_BROWSER_WORKERS = 2
+DEFAULT_BROWSER_WORKERS = 3
 # Proactively replace the WhatsApp Web tab to flush leaked Blob/ZIP & Store RAM
 RECYCLE_AFTER_CHATS = 10
 RECYCLE_AFTER_FILES = 200
