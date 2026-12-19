@@ -1846,6 +1846,9 @@ from amazon_ct_scraper import amazon_ct_bp  # noqa: E402
 app.register_blueprint(amazon_ct_bp)
 from copilot_ai import copilot_bp  # noqa: E402
 app.register_blueprint(copilot_bp)
+import telegram_remote  # noqa: E402
+app.register_blueprint(telegram_remote.telegram_bp)
+telegram_remote.init_app(app)
 # Regex to find Amazon-style order IDs like 407-6518891-4216357
 _AMAZON_ORDER_RE = re.compile(r"(\d{3})\s*[-—]\s*(\d{7})\s*[-—]\s*(\d{4})\d{3}")
 

@@ -7700,6 +7700,14 @@ $pickManyBtn.addEventListener('click', function() {
     var startTime = null;
 
     function escAmz(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+    function showAlert(type, msg) {
+      if (type === 'danger') { alert(msg); }
+      else if ($saveBase) {
+        var orig = $saveBase.innerHTML;
+        $saveBase.textContent = '✓ Saved';
+        setTimeout(function () { $saveBase.innerHTML = orig; }, 1600);
+      }
+    }
 
   fetch('/amazon-download/base-folder')
   .then(function(r){ return r.json(); })
@@ -7719,6 +7727,7 @@ function loadAmzShipFolders() {
   fetch('/amazon-download/ship-folders')
     .then(function(r){ return r.json(); })
     .then(function(d){
+      $refresh.disabled = false;
       if(d.error) {
         $ship.innerHTML = '<option value="">Error: ' + escAmz(d.error) + '</option>';
         return;
@@ -7734,9 +7743,9 @@ function loadAmzShipFolders() {
       });
       $ship.innerHTML = opts;
       $ship.disabled = false;
-      $refresh.disabled = false;
     })
     .catch(function(){
+      $refresh.disabled = false;
       $ship.innerHTML = '<option value="">Failed to load</option>';
     });
 }
@@ -7774,8 +7783,13 @@ $ship.addEventListener('change', function(){ $runBtn.disabled = !this.value; });
         })
         .then(function(r){ return r.json(); })
         .then(function(d){
-            if(d.status==='ok') showAlert('success', 'Base folder saved.');
-            else showAlert('danger', d.error || 'Failed to save.');
+            if(d.status==='ok') {
+                if(d.folder) $base.value = d.folder;
+                showAlert('success', 'Base folder saved.');
+                loadAmzShipFolders();
+            } else {
+                showAlert('danger', d.error || 'Failed to save.');
+            }
         })
         .catch(function(e){ showAlert('danger', e.message); });
     });
@@ -10934,6 +10948,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
         </div>
       </div>
       <div style="display:flex;gap:5px;align-items:center;">
+        <a href="/remote" target="_blank" class="cp-icon-btn" title="Open Remote Status Feed (/remote)" style="width:30px;height:30px;font-size:0.88rem;text-decoration:none;"><i class="ri-broadcast-line"></i></a>
         <button type="button" class="cp-icon-btn" id="copilotClearBtn" title="Clear chat history" style="width:30px;height:30px;font-size:0.86rem;"><i class="ri-delete-bin-6-line"></i></button>
         <button type="button" class="cp-icon-btn" id="copilotSettingsBtn" title="Gemini API, Prompt & Habits Settings" style="width:30px;height:30px;font-size:0.88rem;"><i class="ri-settings-4-line"></i></button>
         <button type="button" class="cp-icon-btn" id="copilotCloseBtn" title="Minimize Copilot" style="width:30px;height:30px;font-size:0.9rem;"><i class="ri-close-line"></i></button>
@@ -11014,6 +11029,29 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
         <textarea id="copilotCustomPromptInput" class="cp-input" rows="2" style="width:100%;resize:vertical;" placeholder="Optional extra business rules (e.g., courier cutoffs)..."></textarea>
       </div>
 
+      <div style="background:rgba(15,23,42,0.85);border:1px solid rgba(56,189,248,0.28);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span style="font-size:0.75rem;font-weight:700;color:#38bdf8;"><i class="ri-telegram-2-line"></i> Telegram Bot &amp; Remote Status Feed</span>
+          <a href="/remote" target="_blank" style="font-size:0.69rem;color:#c4b5fd;text-decoration:none;font-weight:700;">Open /remote Feed &rarr;</a>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="cp-pill-toggle" id="copilotTgEnabledBtn"><i class="ri-robot-2-line"></i> <span>Bot: OFF</span></button>
+          <button type="button" class="cp-pill-toggle on" id="copilotTgNotifyAllBtn"><i class="ri-notification-3-line"></i> <span>Notify Runs: ON</span></button>
+        </div>
+        <div>
+          <label for="copilotTgTokenInput" style="display:block;font-size:0.7rem;color:#94a3b8;margin-bottom:3px;font-weight:700;">BotFather Token (stored locally)</label>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input type="text" id="copilotTgTokenInput" class="cp-input" style="flex:1;font-family:var(--font-mono);font-size:0.73rem;" placeholder="123456:ABC-DEF... (leave blank to keep saved)" autocomplete="off">
+            <button type="button" class="btn btn-secondary" id="copilotTestTgBtn" style="padding:7px 10px;font-size:0.72rem;white-space:nowrap;">Test Bot</button>
+          </div>
+        </div>
+        <div>
+          <label for="copilotTgChatsInput" style="display:block;font-size:0.7rem;color:#94a3b8;margin-bottom:3px;font-weight:700;">Authorized Telegram Chat IDs (send <code>/myid</code> to your bot)</label>
+          <input type="text" id="copilotTgChatsInput" class="cp-input" style="width:100%;font-family:var(--font-mono);font-size:0.73rem;" placeholder="e.g. 987654321" autocomplete="off">
+        </div>
+        <div id="copilotTgStatus" style="font-size:0.7rem;font-family:var(--font-mono);color:#94a3b8;">Checking Telegram bot status...</div>
+      </div>
+
       <div style="background:rgba(15,23,42,0.8);border:1px solid var(--border-subtle);border-radius:10px;padding:10px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
           <span style="font-size:0.74rem;font-weight:700;color:#6ee7b7;"><i class="ri-brain-line"></i> Learned Polaroid Framing Habits</span>
@@ -11046,6 +11084,8 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
     wakeWord: false,
     voiceReply: false,
     hasApiKey: false,
+    tgEnabled: false,
+    tgNotifyAll: true,
     masterInstructions: '',
     queueAuto: false,
     busy: false,
@@ -11106,6 +11146,37 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
     fab.classList.toggle('auto-on', st.autoAssistant);
     fab.classList.toggle('listening', st.wakeWord);
     $('copilotVoiceBanner').style.display = st.wakeWord ? 'block' : 'none';
+
+    var tgBtn = $('copilotTgEnabledBtn');
+    if (tgBtn) {
+      tgBtn.classList.toggle('on', !!st.tgEnabled);
+      tgBtn.querySelector('span').textContent = 'Bot: ' + (st.tgEnabled ? 'ON' : 'OFF');
+    }
+    var tgNotifBtn = $('copilotTgNotifyAllBtn');
+    if (tgNotifBtn) {
+      tgNotifBtn.classList.toggle('on', !!st.tgNotifyAll);
+      tgNotifBtn.querySelector('span').textContent = 'Notify Runs: ' + (st.tgNotifyAll ? 'ON' : 'OFF');
+    }
+  }
+
+  function refreshTelegramStatus() {
+    fetch('/telegram/status')
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var el = $('copilotTgStatus');
+        if (!el || !d || !d.ok) return;
+        if (d.running) {
+          el.innerHTML = '<span style="color:#34d399;">&#9679; Live polling</span> @' + esc(d.bot_username || 'bot') +
+            ' &bull; Chats: ' + esc((d.allowed_chat_ids || []).join(', ') || 'None set');
+        } else if (d.last_error) {
+          el.innerHTML = '<span style="color:#f87171;">&#9679; Error:</span> ' + esc(d.last_error);
+        } else if (d.has_token) {
+          el.innerHTML = '<span style="color:#fbbf24;">&#9675; Token saved</span> (enable Bot: ON and Save to start polling)';
+        } else {
+          el.innerHTML = '<span style="color:#94a3b8;">Not configured yet (create a bot via @BotFather in Telegram)</span>';
+        }
+      })
+      .catch(function () {});
   }
 
   function loadConfig() {
@@ -11118,15 +11189,19 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
         st.autoAssistant = !!d.auto_assistant;
         st.wakeWord = !!d.wake_word;
         st.voiceReply = !!d.voice_reply;
+        st.tgEnabled = !!d.telegram_enabled;
+        st.tgNotifyAll = d.telegram_notify_all !== false;
         st.masterInstructions = d.master_instructions || '';
         if ($('copilotModelSelect') && d.gemini_model) $('copilotModelSelect').value = d.gemini_model;
         if ($('copilotCustomPromptInput')) $('copilotCustomPromptInput').value = d.custom_instructions || '';
+        if ($('copilotTgChatsInput')) $('copilotTgChatsInput').value = d.telegram_allowed_chat_ids || '';
         if ($('copilotKeyStatus')) {
           $('copilotKeyStatus').innerHTML = d.has_api_key
             ? ('<span style="color:#34d399;">&#10003; Saved Key: ' + esc(d.api_key_masked || 'Active') + '</span> &bull; Model: ' + esc(d.gemini_model || 'gemini-3.5-flash-lite'))
             : '<span style="color:#94a3b8;">No API key saved yet (Local Smart Engine active)</span>';
         }
         refreshHeaderUI();
+        refreshTelegramStatus();
         if (st.wakeWord) startWakeListener();
       })
       .catch(function () {});
@@ -11146,6 +11221,8 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
           st.autoAssistant = !!d.auto_assistant;
           st.wakeWord = !!d.wake_word;
           st.voiceReply = !!d.voice_reply;
+          st.tgEnabled = !!d.telegram_enabled;
+          st.tgNotifyAll = d.telegram_notify_all !== false;
           if ($('copilotModelSelect') && d.gemini_model) $('copilotModelSelect').value = d.gemini_model;
           if ($('copilotKeyStatus')) {
             $('copilotKeyStatus').innerHTML = d.has_api_key
@@ -11615,6 +11692,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
             appendMessage('assistant', 'Shipping label creation failed: ' + esc((d && d.error) || 'Unknown error'), 'error');
             return;
           }
+          var lines = ['### Shipping Labels Created & Placed'];
           var lines = ['### Shipping Labels Created & Placed'];
           if (d.created && d.created.amazon) {
             var az = d.created.amazon;
@@ -12209,7 +12287,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
     var willOpen = !pane.classList.contains('open');
     if (willOpen) $('copilotBody').scrollTop = 0;
     pane.classList.toggle('open', willOpen);
-    if (willOpen) refreshHabitsView();
+    if (willOpen) { refreshHabitsView(); refreshTelegramStatus(); }
   });
   $('copilotSettingsCloseBtn').addEventListener('click', function () {
     $('copilotSettingsPane').classList.remove('open');
@@ -12227,14 +12305,21 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
     var patch = {
       gemini_model: $('copilotModelSelect').value,
       voice_reply: st.voiceReply,
-      custom_instructions: $('copilotCustomPromptInput').value
+      custom_instructions: $('copilotCustomPromptInput').value,
+      telegram_enabled: st.tgEnabled,
+      telegram_notify_all: st.tgNotifyAll,
+      telegram_allowed_chat_ids: ($('copilotTgChatsInput') ? $('copilotTgChatsInput').value.trim() : '')
     };
     var keyVal = $('copilotApiKeyInput').value.trim();
     if (keyVal) patch.gemini_api_key = keyVal;
+    var tgTokVal = $('copilotTgTokenInput') ? $('copilotTgTokenInput').value.trim() : '';
+    if (tgTokVal) patch.telegram_bot_token = tgTokVal;
     var statusEl = $('copilotKeyStatus');
     if (runTest && statusEl) statusEl.innerHTML = '<span style="color:#fbbf24;">Testing key against Gemini API...</span>';
     saveConfigPatch(patch).then(function () {
       $('copilotApiKeyInput').value = '';
+      if ($('copilotTgTokenInput')) $('copilotTgTokenInput').value = '';
+      refreshTelegramStatus();
       if (!runTest) {
         $('copilotSettingsPane').classList.remove('open');
         alert('Copilot settings saved!');
@@ -12257,6 +12342,51 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
         .catch(function (err) {
           if (statusEl) statusEl.innerHTML = '<span style="color:#f87171;">&#10007; ' + esc(err.message) + '</span>';
         });
+    });
+  }
+  if ($('copilotTgEnabledBtn')) {
+    $('copilotTgEnabledBtn').addEventListener('click', function () {
+      st.tgEnabled = !st.tgEnabled;
+      refreshHeaderUI();
+    });
+  }
+  if ($('copilotTgNotifyAllBtn')) {
+    $('copilotTgNotifyAllBtn').addEventListener('click', function () {
+      st.tgNotifyAll = !st.tgNotifyAll;
+      refreshHeaderUI();
+    });
+  }
+  if ($('copilotTestTgBtn')) {
+    $('copilotTestTgBtn').addEventListener('click', function () {
+      var tok = $('copilotTgTokenInput') ? $('copilotTgTokenInput').value.trim() : '';
+      var tgEl = $('copilotTgStatus');
+      if (tgEl) tgEl.innerHTML = '<span style="color:#fbbf24;">Testing Telegram bot...</span>';
+      var patch = {
+        telegram_enabled: st.tgEnabled,
+        telegram_notify_all: st.tgNotifyAll,
+        telegram_allowed_chat_ids: ($('copilotTgChatsInput') ? $('copilotTgChatsInput').value.trim() : '')
+      };
+      if (tok) patch.telegram_bot_token = tok;
+      saveConfigPatch(patch).then(function () {
+        if ($('copilotTgTokenInput')) $('copilotTgTokenInput').value = '';
+        return fetch('/telegram/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+      })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.ok) {
+          if (tgEl) tgEl.innerHTML = '<span style="color:#34d399;">&#10003; Verified @' + esc(d.username || 'bot') + (d.pinged_chats ? (' (pinged ' + d.pinged_chats + ' chat)') : '') + '</span>';
+          refreshTelegramStatus();
+        } else {
+          if (tgEl) tgEl.innerHTML = '<span style="color:#f87171;">&#10007; ' + esc(d.error || 'Bot test failed') + '</span>';
+        }
+      })
+      .catch(function (e) {
+        if (tgEl) tgEl.innerHTML = '<span style="color:#f87171;">&#10007; ' + esc(e.message) + '</span>';
+      });
     });
   }
   $('copilotSaveSettingsBtn').addEventListener('click', function () {

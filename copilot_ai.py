@@ -77,6 +77,10 @@ _DEFAULT_CONFIG = {
     "wake_word": "0",
     "voice_reply": "0",
     "custom_instructions": "",
+    "telegram_enabled": "0",
+    "telegram_bot_token": "",
+    "telegram_allowed_chat_ids": "",
+    "telegram_notify_all": "1",
 }
 
 
@@ -213,6 +217,46 @@ def init_memory_db() -> None:
                     created_at TEXT NOT NULL
                 )
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS remote_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT UNIQUE NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'desktop',
+                    chat_id TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    target_folder TEXT NOT NULL DEFAULT '',
+                    hint TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    pct INTEGER NOT NULL DEFAULT 0,
+                    stage TEXT NOT NULL DEFAULT 'queued',
+                    detail TEXT NOT NULL DEFAULT '',
+                    summary_json TEXT NOT NULL DEFAULT '{}',
+                    error TEXT NOT NULL DEFAULT '',
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rr_started ON remote_runs(id DESC)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS remote_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT NOT NULL,
+                    level TEXT NOT NULL DEFAULT 'info',
+                    message TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rl_uid ON remote_logs(run_uid, id ASC)"
             )
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             for k, v in _DEFAULT_CONFIG.items():
@@ -3118,46 +3162,61 @@ def _load_habit_lookup() -> dict[str, dict[str, Any]]:
     return out
 
 
+def _mask_secret(secret: str) -> str:
+    s = (secret or "").strip()
+    if len(s) > 12:
+        return s[:6] + "..." + s[-4:]
+    return "Set" if s else ""
+
+
+def _config_public_payload(cfg: dict[str, str], include_instructions: bool = False) -> dict[str, Any]:
+    key = cfg.get("gemini_api_key") or ""
+    tg_tok = cfg.get("telegram_bot_token") or ""
+    out: dict[str, Any] = {
+        "ok": True,
+        "has_api_key": bool(key),
+        "api_key_masked": _mask_secret(key),
+        "gemini_model": _normalize_gemini_model(cfg.get("gemini_model", "gemini-3.5-flash-lite")),
+        "track_moves": cfg.get("track_moves") == "1",
+        "auto_assistant": cfg.get("auto_assistant") == "1",
+        "wake_word": cfg.get("wake_word") == "1",
+        "voice_reply": cfg.get("voice_reply") == "1",
+        "custom_instructions": cfg.get("custom_instructions", ""),
+        "telegram_enabled": cfg.get("telegram_enabled") == "1",
+        "has_telegram_token": bool(tg_tok),
+        "telegram_token_masked": _mask_secret(tg_tok),
+        "telegram_allowed_chat_ids": cfg.get("telegram_allowed_chat_ids", ""),
+        "telegram_notify_all": cfg.get("telegram_notify_all") == "1",
+    }
+    if include_instructions:
+        out["master_instructions"] = _load_master_instructions()
+    return out
+
+
 # ── Flask Blueprint Routes ────────────────────────────────────────────────
 @copilot_bp.route("/config", methods=["GET", "POST"])
 def route_config():
     if request.method == "GET":
-        cfg = get_config()
-        key = cfg.get("gemini_api_key") or ""
-        masked = (key[:6] + "..." + key[-4:]) if len(key) > 12 else ("Set" if key else "")
-        return jsonify({
-            "ok": True,
-            "has_api_key": bool(key),
-            "api_key_masked": masked,
-            "gemini_model": _normalize_gemini_model(cfg.get("gemini_model", "gemini-3.5-flash-lite")),
-            "track_moves": cfg.get("track_moves") == "1",
-            "auto_assistant": cfg.get("auto_assistant") == "1",
-            "wake_word": cfg.get("wake_word") == "1",
-            "voice_reply": cfg.get("voice_reply") == "1",
-            "custom_instructions": cfg.get("custom_instructions", ""),
-            "master_instructions": _load_master_instructions(),
-        })
+        return jsonify(_config_public_payload(get_config(), include_instructions=True))
     data = request.get_json(silent=True) or {}
     updates: dict[str, Any] = {}
-    for k in ("gemini_api_key", "gemini_model", "track_moves", "auto_assistant", "wake_word", "voice_reply", "custom_instructions"):
+    for k in (
+        "gemini_api_key", "gemini_model", "track_moves", "auto_assistant",
+        "wake_word", "voice_reply", "custom_instructions",
+        "telegram_enabled", "telegram_bot_token", "telegram_allowed_chat_ids", "telegram_notify_all",
+    ):
         if k in data:
             val = data[k]
             if k == "gemini_model":
                 val = _normalize_gemini_model(str(val or ""))
             updates[k] = val
     cfg = update_config(updates)
-    saved_key = cfg.get("gemini_api_key") or ""
-    saved_masked = (saved_key[:6] + "..." + saved_key[-4:]) if len(saved_key) > 12 else ("Set" if saved_key else "")
-    return jsonify({
-        "ok": True,
-        "has_api_key": bool(saved_key),
-        "api_key_masked": saved_masked,
-        "gemini_model": _normalize_gemini_model(cfg.get("gemini_model", "gemini-3.5-flash-lite")),
-        "track_moves": cfg.get("track_moves") == "1",
-        "auto_assistant": cfg.get("auto_assistant") == "1",
-        "wake_word": cfg.get("wake_word") == "1",
-        "voice_reply": cfg.get("voice_reply") == "1",
-    })
+    try:
+        import telegram_remote
+        telegram_remote.sync_worker_state()
+    except Exception:
+        pass
+    return jsonify(_config_public_payload(cfg, include_instructions=False))
 
 
 @copilot_bp.route("/test-key", methods=["POST"])
@@ -3185,17 +3244,13 @@ def route_test_key():
         return jsonify({"ok": False, "error": str(exc)}), 400
 
 
-@copilot_bp.route("/chat", methods=["POST"])
-def route_chat():
+def process_copilot_chat(msg: str, context: dict[str, Any] | None = None, prefix_tag: str = "") -> dict[str, Any]:
+    """Shared chat entrypoint for Desktop Copilot, Telegram Bot, and /remote UI."""
     init_memory_db()
-    data = request.get_json(silent=True) or {}
-    msg = (data.get("message") or "").strip()
-    if not msg:
-        return jsonify({"error": "Message is required."}), 400
-    context = data.get("context") or {}
+    ctx = dict(context or {})
     cfg = get_config()
-    context.setdefault("track_moves", cfg.get("track_moves") == "1")
-    context.setdefault("auto_assistant", cfg.get("auto_assistant") == "1")
+    ctx.setdefault("track_moves", cfg.get("track_moves") == "1")
+    ctx.setdefault("auto_assistant", cfg.get("auto_assistant") == "1")
 
     with _MEM_LOCK:
         with _connect_mem() as conn:
@@ -3227,7 +3282,7 @@ def route_chat():
         last_err = ""
         for idx, cand_m in enumerate(failover_models):
             try:
-                reply_text, actions, engine = _call_gemini_rest(api_key, cand_m, effective_msg, hist, context)
+                reply_text, actions, engine = _call_gemini_rest(api_key, cand_m, effective_msg, hist, ctx)
                 break
             except urllib.error.HTTPError as he:
                 last_err = f"HTTP {he.code}"
@@ -3247,16 +3302,17 @@ def route_chat():
             gemini_note = f"Gemini {last_err} across fallback models — used Local Engine fallback."
 
     if not reply_text:
-        reply_text, actions, engine = _run_local_agent_engine(msg, context, history=hist)
+        reply_text, actions, engine = _run_local_agent_engine(msg, ctx, history=hist)
         if gemini_note:
             reply_text = f"> *{gemini_note}*\n\n{reply_text}"
 
+    stored_user = f"{prefix_tag} {msg}".strip() if prefix_tag else msg
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with _MEM_LOCK:
         with _connect_mem() as conn:
             conn.execute(
                 "INSERT INTO chat_history(role, content, engine, actions_json, created_at) VALUES ('user', ?, '', '[]', ?)",
-                (msg, now),
+                (stored_user, now),
             )
             conn.execute(
                 "INSERT INTO chat_history(role, content, engine, actions_json, created_at) VALUES ('assistant', ?, ?, ?, ?)",
@@ -3264,13 +3320,22 @@ def route_chat():
             )
             conn.commit()
 
-    return jsonify({
+    return {
         "ok": True,
         "reply": reply_text,
         "engine": engine,
         "actions": actions,
         "auto_assistant": cfg.get("auto_assistant") == "1",
-    })
+    }
+
+
+@copilot_bp.route("/chat", methods=["POST"])
+def route_chat():
+    data = request.get_json(silent=True) or {}
+    msg = (data.get("message") or "").strip()
+    if not msg:
+        return jsonify({"error": "Message is required."}), 400
+    return jsonify(process_copilot_chat(msg, context=data.get("context") or {}))
 
 
 @copilot_bp.route("/history", methods=["GET", "DELETE"])
