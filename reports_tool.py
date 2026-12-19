@@ -498,13 +498,20 @@ def _parse_extract_image(text: str) -> dict:
 
 def _parse_amazon_download(text: str) -> dict:
     lines = text.splitlines()
-    stats = {"total_run": 0, "downloaded": 0, "skipped": 0, "errors": 0, "ship_day": "", "all_processed": 0}
+    stats = {
+        "total_run": 0, "downloaded": 0, "skipped": 0, "errors": 0,
+        "unresolved_errors": 0, "total_runs": 1, "ship_day": "", "all_processed": 0,
+    }
     processed_rows = []
     new_rows = []
+    unresolved_rows = []
+    error_log_rows = []
+    run_history_rows = []
     wa_rows = []
     special_items = []
     folder_alert_items = []
     section = None
+    has_combined = False
 
     for raw in lines:
         line = raw.strip()
@@ -512,14 +519,37 @@ def _parse_amazon_download(text: str) -> dict:
             continue
         if line.startswith("Ship Day"):
             stats["ship_day"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Total Runs"):
+            stats["total_runs"] = max(1, _safe_int(line.split(":", 1)[1], 1))
+            has_combined = True
         elif line.startswith("Total orders this run"):
             stats["total_run"] = _safe_int(line.split(":", 1)[1])
         elif line.startswith("Downloaded (new)"):
             stats["downloaded"] = _safe_int(line.split(":", 1)[1])
         elif line.startswith("Skipped (already in report)"):
             stats["skipped"] = _safe_int(line.split(":", 1)[1])
-        elif line.startswith("Errors"):
+        elif line.startswith("Errors") and not line.startswith("Errors:"):
             stats["errors"] = _safe_int(line.split(":", 1)[1])
+        elif line.startswith("Unresolved errors"):
+            stats["unresolved_errors"] = _safe_int(line.split(":", 1)[1])
+            has_combined = True
+        elif line.startswith("LAST RUN SUMMARY") or line.startswith("COMBINED SUMMARY"):
+            section = None
+            if line.startswith("COMBINED SUMMARY"):
+                has_combined = True
+            continue
+        elif line.startswith("RUN HISTORY"):
+            section = "history"
+            has_combined = True
+            continue
+        elif line.startswith("UNRESOLVED ERRORS"):
+            section = "unresolved"
+            has_combined = True
+            continue
+        elif line.startswith("ERROR LOG ACROSS ALL RUNS"):
+            section = "error_log"
+            has_combined = True
+            continue
         elif line.startswith("ALL PROCESSED ORDERS"):
             section = "all"
             continue
@@ -539,7 +569,39 @@ def _parse_amazon_download(text: str) -> dict:
             section = None
             continue
 
-        if section == "all":
+        if section == "history":
+            m = re.match(r"^\d+\.\s*(.+)$", line)
+            if m:
+                parts = [p.strip() for p in m.group(1).split("|")]
+                run_history_rows.append([
+                    parts[0] if len(parts) > 0 else "—",
+                    parts[1] if len(parts) > 1 else "—",
+                    " · ".join(parts[2:9]) if len(parts) > 2 else "—",
+                    parts[-1] if len(parts) > 9 else "—",
+                ])
+        elif section == "unresolved":
+            m = re.match(r"^\d+\.\s*(.+)$", line)
+            if m:
+                parts = [p.strip() for p in m.group(1).split("|")]
+                unresolved_rows.append([
+                    parts[0] if len(parts) > 0 else "",
+                    parts[1] if len(parts) > 1 else "—",
+                    parts[2] if len(parts) > 2 else "—",
+                    parts[4].replace("Failed in:", "").strip() if len(parts) > 4 else "—",
+                    parts[5].replace("Reason:", "").strip() if len(parts) > 5 else "—",
+                ])
+        elif section == "error_log":
+            m = re.match(r"^\d+\.\s*(.+)$", line)
+            if m:
+                parts = [p.strip() for p in m.group(1).split("|")]
+                error_log_rows.append([
+                    parts[0] if len(parts) > 0 else "",
+                    parts[1] if len(parts) > 1 else "—",
+                    parts[4] if len(parts) > 4 else "—",
+                    parts[5] if len(parts) > 5 else "—",
+                    parts[6].replace("Status:", "").strip() if len(parts) > 6 else "—",
+                ])
+        elif section == "all":
             m = re.match(r"^\d+\.\s*(.+)$", line)
             if m:
                 parts = [p.strip() for p in m.group(1).split("|")]
@@ -547,6 +609,7 @@ def _parse_amazon_download(text: str) -> dict:
                     parts[0] if len(parts) > 0 else "",
                     parts[1] if len(parts) > 1 else "—",
                     parts[2] if len(parts) > 2 else "—",
+                    parts[4] if len(parts) > 4 else "—",
                 ])
         elif section == "new":
             m = re.match(r"^\d+\.\s*(.+)$", line)
@@ -570,8 +633,18 @@ def _parse_amazon_download(text: str) -> dict:
                 folder_alert_items.append(line.lstrip("• ").strip())
 
     stats["all_processed"] = len(processed_rows)
+    if unresolved_rows and stats["unresolved_errors"] == 0:
+        stats["unresolved_errors"] = len(unresolved_rows)
+    active_err_cnt = stats["unresolved_errors"] if has_combined else stats["errors"]
+
     alerts = []
-    if stats["errors"] > 0:
+    if unresolved_rows:
+        alerts.append({
+            "level": "danger",
+            "title": f"Unresolved Download Errors ({len(unresolved_rows)})",
+            "items": [f"{r[0]} ({r[1]}) — {r[4]} [Failed in: {r[3]}]" for r in unresolved_rows],
+        })
+    elif stats["errors"] > 0:
         alerts.append({"level": "danger", "title": f"Download Errors ({stats['errors']})", "items": ["Check raw report or retry failed orders."]})
     if special_items:
         alerts.append({"level": "warn", "title": f"Special Attention ({len(special_items)})", "items": special_items})
@@ -579,20 +652,27 @@ def _parse_amazon_download(text: str) -> dict:
         alerts.append({"level": "warn", "title": "Folder Alerts (Empty / Multi-Zip)", "items": folder_alert_items})
 
     tables = []
+    if unresolved_rows:
+        tables.append({"title": f"Unresolved Errors ({len(unresolved_rows)})", "columns": ["Order ID", "Buyer", "Variants", "Failed Runs", "Reason"], "rows": unresolved_rows})
+    if run_history_rows:
+        tables.append({"title": f"Run History ({len(run_history_rows)})", "columns": ["Run", "Time", "Summary", "Report File"], "rows": run_history_rows})
+    if error_log_rows:
+        tables.append({"title": f"Error Log All Runs ({len(error_log_rows)})", "columns": ["Order ID", "Buyer", "Run", "Reason", "Resolution"], "rows": error_log_rows})
     if new_rows:
         tables.append({"title": f"This Run ({len(new_rows)})", "columns": ["Order ID", "Buyer", "Variants", "Status"], "rows": new_rows})
-    tables.append({"title": f"All Processed ({len(processed_rows)})", "columns": ["Order ID", "Buyer", "Variants"], "rows": processed_rows})
+    tables.append({"title": f"All Processed ({len(processed_rows)})", "columns": ["Order ID", "Buyer", "Variants", "Run"], "rows": processed_rows})
     if wa_rows:
         tables.append({"title": f"WhatsApp Folders ({len(wa_rows)})", "columns": ["Folder Name"], "rows": wa_rows})
 
+    runs_tag = f" · {stats['total_runs']} runs" if stats["total_runs"] > 1 else ""
     return {
         "kpis": [
             {"label": "Total Processed", "value": stats["all_processed"], "color": "#a78bfa"},
             {"label": "Downloaded (Run)", "value": stats["downloaded"], "color": "#34d399"},
             {"label": "Skipped", "value": stats["skipped"], "color": "#fbbf24"},
-            {"label": "Errors", "value": stats["errors"], "color": "#f87171" if stats["errors"] else "#94a3b8"},
+            {"label": "Unresolved Errors" if has_combined else "Errors", "value": active_err_cnt, "color": "#f87171" if active_err_cnt else "#94a3b8"},
         ],
-        "quick_summary": f"Ship {stats['ship_day'] or '?'} · {stats['all_processed']} total · {stats['downloaded']} new · {stats['errors']} err",
+        "quick_summary": f"Ship {stats['ship_day'] or '?'}{runs_tag} · {stats['all_processed']} total · {stats['downloaded']} new · {active_err_cnt} err",
         "metrics": stats,
         "alerts": alerts,
         "chart": {

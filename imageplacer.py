@@ -368,11 +368,13 @@ def process_image(filepath: str, out_path: str, layout: dict,
                               fill_ox, fill_oy, zoom)
         img = img.rotate(-90, expand=True)
     else:
+        if rotation in (90, 180, 270):
+            img = img.rotate(-rotation, expand=True)
         if mode == "fit":
             img = _fit_to_frame(img, layout["frame_w_px"], layout["frame_h_px"])
         else:
             img = _fill_frame(img, layout["frame_w_px"], layout["frame_h_px"],
-                              offset_x, offset_y)
+                              offset_x, offset_y, zoom)
         
  
     # ------------------------------

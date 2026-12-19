@@ -27,7 +27,7 @@ from db import get_setting, set_setting
 
 app = Flask(__name__)
 app.secret_key = os.urandom(32)
-app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024 * 1024
 
 _progress_queues: dict[str, queue.Queue] = {}
 _progress_lock = threading.Lock()
@@ -327,7 +327,7 @@ _LABEL_WORKER_SCRIPT = str(Path(__file__).with_name("label_scan_worker.py"))
 
 def _scan_label_pages_parallel(label_pdf: Path, total_pages: int,
                                oid_to_serial: dict[str, int],
-                               progress) -> dict[int, list]:
+                               progress, capture_text: bool = False) -> dict[int, list]:
     """Scan label pages across worker processes.  Returns {page_num: quads}
     for every page a worker finished; missing pages are scanned in-process
     by the caller.  Calls progress(n_done) as pages finish."""
@@ -344,7 +344,8 @@ def _scan_label_pages_parallel(label_pdf: Path, total_pages: int,
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     init_line = json.dumps({"pdf": str(label_pdf),
                             "oid_to_serial": oid_to_serial,
-                            "threads": threads}) + "\n"
+                            "threads": threads,
+                            "capture_text": capture_text}) + "\n"
 
     def _read_reply(proc) -> dict:
         for line in proc.stdout:
@@ -483,7 +484,8 @@ def _number_shipping_labels(output_folder: Path,
             label_scan_worker.label_quadrants(page)):
 
             if page_scan is not None:
-                oid4, log_records = page_scan[qi]
+                entry = page_scan[qi]
+                oid4, log_records = entry[0], entry[1]
                 for level, msg, args in log_records:
 
                     _m1_log.log(level, msg, *args)
@@ -535,6 +537,13 @@ def _number_shipping_labels(output_folder: Path,
         return None
     doc.close()
     _m1_log.info("Numbered %d labels -> %s", labeled_count, out_path)
+
+    # Queue asynchronous Amazon customer extraction so PDF stamping returns at full speed
+    try:
+        import customer_tracking as _ct
+        _ct.enqueue_amazon_label_tracking(label_pdf, output_folder)
+    except Exception as _ct_exc:
+        _m1_log.warning("Customer tracking update (Amazon labels) skipped: %s", _ct_exc)
 
     # --- Build report data ----------------------------------------------
     output_oids = set(oid_to_serial.keys())
@@ -690,6 +699,7 @@ def _number_flipkart_labels(output_folder: Path,
     
     _m1_log.info("Flipkart label scan: %d pages, %d known order IDs: %s",
                  total_pages, len(oid_to_serial), list(oid_to_serial.keys()))
+    fk_label_texts: list[str] = []
     
     for page_num in range(total_pages):
         page = doc[page_num]
@@ -712,6 +722,7 @@ def _number_flipkart_labels(output_folder: Path,
             # --- Extract text from this quadrant ---
             text = page.get_text("text", clip=clip).strip()
             if text:
+                fk_label_texts.append(text)
                 oid4 = _find_fk_oid4(text)
                 if oid4:
                     _m1_log.info("P%d %s: Flipkart TEXT match -> %s",
@@ -792,6 +803,14 @@ def _number_flipkart_labels(output_folder: Path,
         return None
     doc.close()
     _m1_log.info("Numbered %d Flipkart labels -> %s", labeled_count, out_path)
+
+    # Record extracted Flipkart customer details + sibling folder mobiles asynchronously
+    try:
+        if fk_label_texts:
+            import customer_tracking as _ct
+            _ct.enqueue_flipkart_label_tracking(fk_label_texts, output_folder)
+    except Exception as _ct_exc:
+        _m1_log.warning("Customer tracking update (Flipkart labels) skipped: %s", _ct_exc)
 
     # --- Build report data ---
     output_oids = set(oid_to_serial.keys())
@@ -1290,6 +1309,17 @@ def _run_module1(folder_path: str, task_id: str, run_wetransfer: bool = False):
                 wetransfer_info["wetransfer_error"] = str(exc)
 
         elapsed_total = round(time.perf_counter() - t0, 1)
+        try:
+            from db import log_activity
+            log_activity("module1", "combine_and_labels", json.dumps({
+                "folder": str(folder),
+                "orders": num_orders,
+                "boards": total_boards,
+                "wetransfer": bool(run_wetransfer),
+                "elapsed": elapsed_total,
+            }))
+        except Exception:
+            pass
         _emit(q, stage="done", pct=100, done=True,
               detail=f"Completed in {elapsed_total}s",
               result={
@@ -1810,6 +1840,12 @@ app.register_blueprint(fk_final_report_bp)
 
 from reports_tool import reports_bp
 app.register_blueprint(reports_bp)
+from customer_tracking import customer_tracking_bp  # noqa: E402
+app.register_blueprint(customer_tracking_bp)
+from amazon_ct_scraper import amazon_ct_bp  # noqa: E402
+app.register_blueprint(amazon_ct_bp)
+from copilot_ai import copilot_bp  # noqa: E402
+app.register_blueprint(copilot_bp)
 # Regex to find Amazon-style order IDs like 407-6518891-4216357
 _AMAZON_ORDER_RE = re.compile(r"(\d{3})\s*[-—]\s*(\d{7})\s*[-—]\s*(\d{4})\d{3}")
 

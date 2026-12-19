@@ -2088,6 +2088,26 @@ def _get_browser_slot(slot: int) -> _BrowserSlot:
         return _browser_slots[slot]
 
 
+def close_whatsapp_browsers() -> dict:
+    """Close all open WhatsAppBrowser instances cleanly on their owning slot threads."""
+    with _slot_lock:
+        items = list(_browser_slots.items())
+    handles = []
+    for slot, bslot in items:
+        handles.append((slot, *bslot.submit(lambda browser: browser.close() or True)))
+    closed = 0
+    errors = []
+    for slot, evt, box in handles:
+        if evt.wait(timeout=15):
+            if "error" in box:
+                errors.append(f"[B{slot}] {box['error']}")
+            else:
+                closed += 1
+        else:
+            errors.append(f"[B{slot}] Timed out closing browser")
+    return {"ok": not errors, "closed": closed, "errors": errors}
+
+
 def _gc_page(browser: WhatsAppBrowser, page) -> None:
     """Trigger V8 garbage collection between chats to free ZIP/Blob buffers."""
     if browser.context is None or page is None or page.is_closed():
@@ -3935,6 +3955,16 @@ def fkwa_run():
     "fallback": bool (try the other method if the first fails), "reprocess": bool,
     "limit": int, "browsers": 1..3}"""
     return _start("run")
+
+
+@flipkart_whatsapp_bp.route("/flipkart-whatsapp/close-browsers", methods=["POST"])
+def fkwa_close_browsers():
+    """Close open Playwright WhatsApp check/run browser windows cleanly on their slot threads."""
+    with _pq_lock:
+        if _active_task is not None:
+            return jsonify({"error": "A WhatsApp task is currently running."}), 409
+    res = close_whatsapp_browsers()
+    return jsonify(res), (200 if res.get("ok") else 500)
 
 
 @flipkart_whatsapp_bp.route("/flipkart-whatsapp/progress/<task_id>")

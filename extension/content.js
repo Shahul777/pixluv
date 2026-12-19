@@ -377,7 +377,7 @@ const DOWNLOAD_CONCURRENCY = 2;
         }
         session.folderIds = new Set(base.folders.flatMap((f) => f.ids));
         const baseRow = ['Base folder', `${base.name} · ${fmt.count(base.folders.length, 'order folder')} · ${
-          base.hasReport ? `FlipkartReport.txt: ${fmt.count(base.report.length, 'order')}` : 'no FlipkartReport.txt'}`];
+          base.hasReport ? `Flipkart_Orders_Report.txt: ${fmt.count(base.report.length, 'order')}` : 'no Flipkart_Orders_Report.txt'}`];
 
         const st = wa.status();
         if (!st.ready) throw new Error(st.text);
@@ -935,7 +935,7 @@ const DOWNLOAD_CONCURRENCY = 2;
         nodes.push(h('div', {
           class: 'hint',
           text: `Type the order number to find its folder · ${fmt.count(base.folders.length, 'folder')} in ${base.name}${
-            base.hasReport ? ` · ${fmt.count(base.report.length, 'order')} in FlipkartReport.txt` : ' · no FlipkartReport.txt'}`,
+            base.hasReport ? ` · ${fmt.count(base.report.length, 'order')} in Flipkart_Orders_Report.txt` : ' · no Flipkart_Orders_Report.txt'}`,
         }));
       }
       this.resultsEl.replaceChildren(...nodes);
@@ -971,16 +971,16 @@ const DOWNLOAD_CONCURRENCY = 2;
             h('span', { class: 'k', text: 'Quantity' }), h('span', { class: `v${many ? ' qty-many' : ''}`, text: e.quantity || '–' }),
             h('span', { class: 'k', text: 'Product' }), h('span', { class: 'v', text: e.product || '–' }),
             h('span', { class: 'k', text: 'Processed' }), h('span', { class: 'v', text: e.date || '–' }))));
-          if (m.report.how === 'name') card.append(h('span', { class: 'fc-note', text: 'FlipkartReport.txt row matched by buyer name' }));
+          if (m.report.how === 'name') card.append(h('span', { class: 'fc-note', text: 'Flipkart_Orders_Report.txtrow matched by buyer name' }));
           if (m.report.how === 'digits') {
-            card.append(h('span', { class: 'fc-note warn', text: '⚠ The FlipkartReport.txt buyer name differs from this folder name – check before saving' }));
+            card.append(h('span', { class: 'fc-note warn', text: '⚠ The Flipkart_Orders_Report.txtbuyer name differs from this folder name – check before saving' }));
           }
         }
       } else {
         const base = this.session.base;
         card.append(h('span', {
           class: 'fc-note',
-          text: base.hasReport ? 'Not in FlipkartReport.txt (Amazon or manually created folder)' : `No FlipkartReport.txt in ${base.name}`,
+          text: base.hasReport ? 'Not in Flipkart_Orders_Report.txt(Amazon or manually created folder)' : `No Flipkart_Orders_Report.txtin ${base.name}`,
         }));
       }
       return card;

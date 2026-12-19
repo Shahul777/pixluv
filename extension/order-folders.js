@@ -3,7 +3,7 @@
 
   const NS = (root[Symbol.for('waOrderMedia')] = root[Symbol.for('waOrderMedia')] || {});
 
-  const REPORT_FILENAME = 'FlipkartReport.txt';
+  const REPORT_FILENAME = 'Flipkart_Orders_Report.txt';
   const REPORT_DATE_RE = /^\d{4}-\d{2}-\d{2}/;
   const IMAGE_EXT_RE = /\.(jpe?g|png|bmp|tiff?|webp|heic|heif)$/i;
   // A real extension has a letter in it ('.pdf', '.7z'), unlike '.09' in 'at 22.05.09'.
@@ -33,7 +33,7 @@
   }
 
   /** read_report_entries: legacy 4-field and current 5-field lines. */
-  function parseFlipkartReport(text) {
+  function parseFlipkart_Orders_Report(text) {
     const entries = [];
     for (const raw of String(text || '').split(LINE_SPLIT_RE)) {
       const line = pyStrip(raw);
@@ -117,7 +117,7 @@
   }
 
   /**
-   * FlipkartReport.txt rows for one order folder.
+   * Flipkart_Orders_Report.txtrows for one order folder.
    * how: 'exact' (folder name == BuyerName-XXXX), 'name' (buyer name matches like
    * polaroid_tool._flipkart_match) or 'digits' (only the 4 digits match – buyer differs).
    */
@@ -229,7 +229,7 @@
       handle: dirHandle,
       folders,
       hasReport: reportText !== null,
-      report: reportText === null ? [] : parseFlipkartReport(reportText),
+      report: reportText === null ? [] : parseFlipkart_Orders_Report(reportText),
     };
   }
 
@@ -377,7 +377,7 @@
     TEMP_DIR,
     sanitizeName,
     extractOrderDigits,
-    parseFlipkartReport,
+    parseFlipkart_Orders_Report,
     folderOrderIds,
     extractNamePart,
     orderQueryToDigits,

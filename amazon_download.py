@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -8,6 +9,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 from flask import Blueprint, Response, jsonify, request
@@ -38,6 +40,9 @@ _browser_context = None
 _browser_instance = None
 _playwright_instance = None
 _browser_lock = threading.Lock()
+_launch_thread: threading.Thread | None = None
+_launch_close_event: threading.Event | None = None
+_launch_state: dict = {"running": False, "logged_in": False, "url": ""}
 
 # --- Day-of-week mapping ------------------------------------------------------
 DAY_ABBREVS = {
@@ -120,30 +125,418 @@ def _extract_photo_count_from_title(title: str) -> str:
 
 
 REPORT_FILENAME = "amazonDownload_report.txt"
+_VERSIONED_REPORT_RE = re.compile(
+    r"^(\d+)(?:st|nd|rd|th)_run_(?:.*_)?amazonDownload_report\.txt$",
+    re.IGNORECASE,
+)
+
+
+def _ordinal(n: int) -> str:
+    """Return ordinal string for a positive integer (1 -> '1st', 2 -> '2nd', etc.)."""
+    if 11 <= (n % 100) <= 13:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _format_variants_display(variants: list[str] | None, items_detail: list[dict] | None) -> str:
+    """Format variants + quantities into a readable string, preserving Qty > 1."""
+    if items_detail:
+        parts = []
+        for it in items_detail:
+            v = (it.get("variant") or "4x3").strip()
+            qty = int(it.get("quantity", 1) or 1)
+            parts.append(f"{v} (Qty: {qty})" if qty > 1 else v)
+        if parts:
+            return ", ".join(parts)
+    if variants:
+        return ", ".join(str(v).strip() for v in variants if v)
+    return ""
+
+
+def _parse_variants_display(variants_str: str) -> tuple[list[str], list[dict]]:
+    """Parse a variants string like '4x3, 4x6 (Qty: 2)' into (variants, items_detail)."""
+    raw = (variants_str or "").strip()
+    if not raw or raw == "?":
+        return [], []
+    tokens = [t.strip() for t in re.split(r",\s*(?![^()]*\))", raw) if t.strip()]
+    variants: list[str] = []
+    items_detail: list[dict] = []
+    for tok in tokens:
+        m = re.match(r"^(.*?)\s*\(Qty:\s*(\d+)\)\s*$", tok, re.IGNORECASE)
+        if m:
+            var_name = m.group(1).strip() or "4x3"
+            qty = int(m.group(2))
+        else:
+            var_name = tok
+            qty = 1
+        variants.append(var_name)
+        items_detail.append({"variant": var_name, "quantity": qty})
+    return variants, items_detail
+
+
+def _load_report_state(base_folder: Path) -> dict:
+    """Load combined state from existing amazonDownload_report.txt (supports both
+    multi-run combined reports and legacy single-run reports).
+    """
+    state = {
+        "processed_orders": {},   # oid -> dict
+        "unresolved_errors": {},  # oid -> dict
+        "run_history": [],        # list[dict]
+        "error_log": [],          # list[dict]
+        "ship_days": [],          # list[str]
+    }
+    report_path = base_folder / REPORT_FILENAME
+    if not report_path.exists():
+        return state
+
+    try:
+        content = report_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return state
+
+    section = None
+    has_new_error_sections = False
+    legacy_last_updated = ""
+    legacy_ship_day = ""
+    legacy_summary = {"found": 0, "downloaded": 0, "skipped": 0, "errors": 0, "elapsed": 0.0}
+    legacy_this_run_errors: dict[str, dict] = {}
+    legacy_qty_hints: list[tuple[str, str, str, int]] = []
+
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line or set(line) <= {"=", "-"}:
+            continue
+
+        if line.startswith("Last Updated:"):
+            legacy_last_updated = line.split(":", 1)[1].strip()
+            continue
+        if line.startswith("Ship Day"):
+            val = line.split(":", 1)[1].strip()
+            m_all = re.search(r"\(All runs:\s*([^)]+)\)", val, re.IGNORECASE)
+            if m_all:
+                for sd in [s.strip() for s in m_all.group(1).split(",") if s.strip()]:
+                    if sd not in state["ship_days"]:
+                        state["ship_days"].append(sd)
+            legacy_ship_day = re.sub(r"\s*\(All runs:.*\)$", "", val, flags=re.IGNORECASE).strip()
+            if legacy_ship_day and legacy_ship_day not in state["ship_days"]:
+                state["ship_days"].append(legacy_ship_day)
+            continue
+
+        if line.startswith("LAST RUN SUMMARY"):
+            section = "last_summary"
+            continue
+        if line.startswith("COMBINED SUMMARY"):
+            section = "combined_summary"
+            has_new_error_sections = True
+            continue
+        if line.startswith("RUN HISTORY"):
+            section = "run_history"
+            has_new_error_sections = True
+            continue
+        if line.startswith("UNRESOLVED ERRORS"):
+            section = "unresolved"
+            has_new_error_sections = True
+            continue
+        if line.startswith("ERROR LOG ACROSS ALL RUNS"):
+            section = "error_log"
+            has_new_error_sections = True
+            continue
+        if line.startswith("ALL PROCESSED ORDERS"):
+            section = "all"
+            continue
+        if line.startswith("THIS RUN - NEWLY PROCESSED") or line.startswith("THIS RUN - PROCESSED ORDERS"):
+            section = "this_run"
+            continue
+        if line.startswith("SPECIAL ATTENTION"):
+            section = "special"
+            continue
+        if line.startswith("WHATSAPP ORDERS") or line.startswith("FOLDER ALERTS") or line.startswith("END OF REPORT"):
+            section = None
+            continue
+
+        if section == "last_summary":
+            if line.startswith("Total orders this run"):
+                try:
+                    legacy_summary["found"] = int(re.sub(r"[^\d]", "", line.split(":", 1)[1]) or 0)
+                except ValueError:
+                    pass
+            elif line.startswith("Downloaded (new)"):
+                try:
+                    legacy_summary["downloaded"] = int(re.sub(r"[^\d]", "", line.split(":", 1)[1]) or 0)
+                except ValueError:
+                    pass
+            elif line.startswith("Skipped (already in report)"):
+                try:
+                    legacy_summary["skipped"] = int(re.sub(r"[^\d]", "", line.split(":", 1)[1]) or 0)
+                except ValueError:
+                    pass
+            elif line.startswith("Errors"):
+                try:
+                    legacy_summary["errors"] = int(re.sub(r"[^\d]", "", line.split(":", 1)[1]) or 0)
+                except ValueError:
+                    pass
+            elif line.startswith("Time Taken"):
+                m_t = re.search(r"([\d.]+)", line.split(":", 1)[1])
+                if m_t:
+                    legacy_summary["elapsed"] = float(m_t.group(1))
+        elif section == "run_history":
+            m_run = re.match(r"^\d+\.\s*(.+)$", line)
+            if m_run:
+                parts = [p.strip() for p in m_run.group(1).split("|")]
+                run_label = parts[0] if len(parts) > 0 else "1st run"
+                m_rn = re.match(r"(\d+)", run_label)
+                run_num = int(m_rn.group(1)) if m_rn else len(state["run_history"]) + 1
+                entry = {
+                    "run_num": run_num,
+                    "run_label": run_label,
+                    "timestamp": parts[1] if len(parts) > 1 else "",
+                    "ship_day": "",
+                    "pages_scanned": 1,
+                    "found": 0,
+                    "downloaded": 0,
+                    "skipped": 0,
+                    "errors": 0,
+                    "elapsed": 0.0,
+                    "report_file": "",
+                    "stopped": False,
+                    "error_notes": [],
+                }
+                for p in parts[2:]:
+                    if p.lower().startswith("ship:"):
+                        entry["ship_day"] = p.split(":", 1)[1].strip()
+                        if entry["ship_day"] and entry["ship_day"] not in state["ship_days"]:
+                            state["ship_days"].append(entry["ship_day"])
+                    elif p.lower().startswith("pages:"):
+                        entry["pages_scanned"] = int(re.sub(r"[^\d]", "", p.split(":", 1)[1]) or 1)
+                    elif p.lower().startswith("found:"):
+                        entry["found"] = int(re.sub(r"[^\d]", "", p.split(":", 1)[1]) or 0)
+                    elif p.lower().startswith("new:"):
+                        entry["downloaded"] = int(re.sub(r"[^\d]", "", p.split(":", 1)[1]) or 0)
+                    elif p.lower().startswith("skipped:"):
+                        entry["skipped"] = int(re.sub(r"[^\d]", "", p.split(":", 1)[1]) or 0)
+                    elif p.lower().startswith("errors:"):
+                        entry["errors"] = int(re.sub(r"[^\d]", "", p.split(":", 1)[1]) or 0)
+                    elif p.endswith("s") and re.match(r"^[\d.]+s$", p):
+                        entry["elapsed"] = float(p[:-1])
+                    elif p.lower().endswith(".txt"):
+                        entry["report_file"] = p
+                    elif "stopped" in p.lower():
+                        entry["stopped"] = True
+                state["run_history"].append(entry)
+            elif state["run_history"] and line.startswith("Errors:"):
+                notes_raw = line.split(":", 1)[1].strip()
+                if notes_raw:
+                    state["run_history"][-1]["error_notes"].append(notes_raw)
+        elif section == "unresolved":
+            m_err = re.match(r"^\d+\.\s*(.+)$", line)
+            if m_err:
+                parts = [p.strip() for p in m_err.group(1).split("|")]
+                m_oid = re.search(r"\d{3}-\d{7}-\d{7}", parts[0])
+                if not m_oid:
+                    continue
+                oid = m_oid.group(0)
+                name = parts[1] if len(parts) > 1 and parts[1] else "?"
+                variants_str = parts[2] if len(parts) > 2 else ""
+                variants, items_detail = _parse_variants_display(variants_str)
+                status = parts[3] if len(parts) > 3 and parts[3] else "error"
+                failed_runs: list[str] = []
+                reason = ""
+                for p in parts[4:]:
+                    if p.lower().startswith("failed in:"):
+                        failed_runs = [r.strip() for r in p.split(":", 1)[1].split(",") if r.strip()]
+                    elif p.lower().startswith("reason:"):
+                        reason = p.split(":", 1)[1].strip()
+                    elif not reason:
+                        reason = p
+                state["unresolved_errors"][oid] = {
+                    "order_id": oid,
+                    "name": name,
+                    "variants": variants,
+                    "items_detail": items_detail,
+                    "status": status,
+                    "failed_runs": failed_runs or ["previous run"],
+                    "last_run": failed_runs[-1] if failed_runs else "previous run",
+                    "last_timestamp": legacy_last_updated,
+                    "reason": reason or "Unknown error",
+                }
+        elif section == "error_log":
+            m_el = re.match(r"^\d+\.\s*(.+)$", line)
+            if m_el:
+                parts = [p.strip() for p in m_el.group(1).split("|")]
+                m_oid = re.search(r"\d{3}-\d{7}-\d{7}", parts[0])
+                if not m_oid:
+                    continue
+                oid = m_oid.group(0)
+                name = parts[1] if len(parts) > 1 and parts[1] else "?"
+                variants_str = parts[2] if len(parts) > 2 else ""
+                variants, _ = _parse_variants_display(variants_str)
+                status = parts[3] if len(parts) > 3 and parts[3] else "error"
+                run_col = parts[4] if len(parts) > 4 else ""
+                run_label = run_col
+                ts = ""
+                m_rt = re.match(r"^(.*?)\s*\(([^)]+)\)\s*$", run_col)
+                if m_rt:
+                    run_label = m_rt.group(1).strip()
+                    ts = m_rt.group(2).strip()
+                reason = parts[5] if len(parts) > 5 else "Unknown error"
+                resolution = "STILL UNRESOLVED"
+                if len(parts) > 6 and parts[6].lower().startswith("status:"):
+                    resolution = parts[6].split(":", 1)[1].strip()
+                state["error_log"].append({
+                    "order_id": oid,
+                    "name": name,
+                    "variants": variants,
+                    "status": status,
+                    "run_label": run_label,
+                    "timestamp": ts,
+                    "reason": reason,
+                    "resolution": resolution,
+                })
+        elif section == "all":
+            m_all_row = re.match(r"^\d+\.\s*(.+)$", line)
+            if m_all_row:
+                parts = [p.strip() for p in m_all_row.group(1).split("|")]
+                m_oid = re.search(r"\d{3}-\d{7}-\d{7}", parts[0])
+                if not m_oid:
+                    continue
+                oid = m_oid.group(0)
+                name = parts[1] if len(parts) > 1 and parts[1] else "?"
+                variants_str = parts[2] if len(parts) > 2 else ""
+                variants, items_detail = _parse_variants_display(variants_str)
+                status = parts[3] if len(parts) > 3 and parts[3] else "done"
+                run_label = parts[4] if len(parts) > 4 and parts[4] else "1st run"
+                state["processed_orders"][oid] = {
+                    "order_id": oid,
+                    "name": name,
+                    "variants": variants,
+                    "items_detail": items_detail,
+                    "status": status,
+                    "run_label": run_label,
+                }
+        elif section == "this_run" and not has_new_error_sections:
+            m_tr = re.match(r"^\d+\.\s*(.+)$", line)
+            if m_tr:
+                parts = [p.strip() for p in m_tr.group(1).split("|")]
+                m_oid = re.search(r"\d{3}-\d{7}-\d{7}", parts[0])
+                if not m_oid:
+                    continue
+                oid = m_oid.group(0)
+                name = parts[1] if len(parts) > 1 and parts[1] else "?"
+                variants_str = parts[2] if len(parts) > 2 else ""
+                variants, items_detail = _parse_variants_display(variants_str)
+                status = (parts[3] if len(parts) > 3 else "").lower()
+                if "error" in status:
+                    legacy_this_run_errors[oid] = {
+                        "order_id": oid,
+                        "name": name,
+                        "variants": variants,
+                        "items_detail": items_detail,
+                        "status": "error",
+                        "failed_runs": ["1st run"],
+                        "last_run": "1st run",
+                        "last_timestamp": legacy_last_updated,
+                        "reason": "Failed in previous run (legacy report)",
+                    }
+                elif oid in state["processed_orders"] and status:
+                    state["processed_orders"][oid]["status"] = status
+        elif section == "special" and not has_new_error_sections:
+            m_qty = re.match(r"^[•\-\*]\s*(.+?)-(\d{4})\s*\(([^)]+)\)\s*->\s*Qty:\s*(\d+)", line)
+            if m_qty:
+                legacy_qty_hints.append((m_qty.group(1).strip(), m_qty.group(2), m_qty.group(3).strip(), int(m_qty.group(4))))
+
+    # Legacy compatibility: move any errored orders out of processed_orders so they get retried & tracked
+    if not has_new_error_sections:
+        for oid, err_entry in legacy_this_run_errors.items():
+            state["processed_orders"].pop(oid, None)
+            state["unresolved_errors"][oid] = err_entry
+            state["error_log"].append({
+                "order_id": oid,
+                "name": err_entry["name"],
+                "variants": err_entry["variants"],
+                "status": "error",
+                "run_label": "1st run",
+                "timestamp": legacy_last_updated,
+                "reason": err_entry["reason"],
+                "resolution": "STILL UNRESOLVED",
+            })
+
+        # Restore Qty > 1 hints into legacy processed_orders items_detail
+        for h_name, h_oid4, h_var, h_qty in legacy_qty_hints:
+            for oid, p_entry in state["processed_orders"].items():
+                if oid.endswith(h_oid4) and (not p_entry["name"] or p_entry["name"] == h_name or p_entry["name"] == "?"):
+                    updated = False
+                    for it in p_entry["items_detail"]:
+                        if it.get("variant") == h_var and it.get("quantity", 1) == 1:
+                            it["quantity"] = h_qty
+                            updated = True
+                            break
+                    if not updated:
+                        p_entry["items_detail"].append({"variant": h_var, "quantity": h_qty})
+                    break
+
+        if (state["processed_orders"] or state["unresolved_errors"] or legacy_summary["found"] > 0) and not state["run_history"]:
+            err_notes = [
+                f"{oid} ({e.get('name', '?')} - {e.get('reason', 'error')})"
+                for oid, e in state["unresolved_errors"].items()
+            ]
+            state["run_history"].append({
+                "run_num": 1,
+                "run_label": "1st run",
+                "timestamp": legacy_last_updated,
+                "ship_day": legacy_ship_day,
+                "pages_scanned": 1,
+                "found": legacy_summary["found"] or (len(state["processed_orders"]) + len(state["unresolved_errors"])),
+                "downloaded": legacy_summary["downloaded"] or len(state["processed_orders"]),
+                "skipped": legacy_summary["skipped"],
+                "errors": legacy_summary["errors"] or len(state["unresolved_errors"]),
+                "elapsed": legacy_summary["elapsed"],
+                "report_file": f"1st_run_{REPORT_FILENAME}",
+                "stopped": False,
+                "error_notes": err_notes,
+            })
+
+    return state
 
 
 def _parse_report_order_ids(base_folder: Path) -> set:
-    """Parse the existing amazonDownload_report.txt and extract all order IDs (full 3-digit+ IDs)
-    that have been previously processed/downloaded. Returns a set of full order IDs."""
-    report_path = base_folder / REPORT_FILENAME
-    if not report_path.exists():
-        return set()
+    """Return the set of successfully processed full order IDs from amazonDownload_report.txt.
+    Errored / unresolved orders are NOT included so subsequent runs automatically retry them."""
+    state = _load_report_state(base_folder)
+    return set(state["processed_orders"].keys())
 
-    processed_ids = set()
+
+def _next_run_number_and_archive_legacy(base_folder: Path) -> int:
+    """Determine the next run number from existing *_run_amazonDownload_report.txt files.
+    If a legacy amazonDownload_report.txt exists with no versioned run files, archive it
+    as 1st_run_amazonDownload_report.txt and start the new run at 2."""
+    max_num = 0
     try:
-        content = report_path.read_text(encoding="utf-8")
-        # Look for lines in PROCESSED ORDERS section with format:
-        # "   1. order_id | name | variants | status"
-        # or lines containing order IDs (pattern: ###-#######-#######)
-        for line in content.split("\n"):
-            # Match full Amazon order IDs like "408-1234567-1234567"
-            matches = re.findall(r"\d{3}-\d{7}-\d{7}", line)
-            for m in matches:
-                processed_ids.add(m)
-    except Exception:
+        for f in base_folder.iterdir():
+            if not f.is_file():
+                continue
+            m = _VERSIONED_REPORT_RE.match(f.name)
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+    except OSError:
         pass
 
-    return processed_ids
+    if max_num > 0:
+        return max_num + 1
+
+    legacy_report = base_folder / REPORT_FILENAME
+    if legacy_report.is_file():
+        archived = base_folder / f"1st_run_{REPORT_FILENAME}"
+        if not archived.exists():
+            try:
+                shutil.copy2(legacy_report, archived)
+                log.info("Archived existing report as %s", archived.name)
+            except OSError as exc:
+                log.warning("Could not archive legacy report: %s", exc)
+        return 2
+
+    return 1
 
 
 def _sanitize_name(name: str) -> str:
@@ -292,8 +685,18 @@ def _launch_browser():
 
 
 def _close_browser():
-    """Close the browser and playwright instance."""
+    """Close the browser and playwright instance cleanly on its owning thread."""
     global _playwright_instance, _browser_instance, _browser_context
+    global _launch_thread, _launch_close_event
+
+    with _browser_lock:
+        lt = _launch_thread
+        ce = _launch_close_event
+
+    if lt is not None and lt.is_alive() and lt is not threading.current_thread():
+        if ce is not None:
+            ce.set()
+        lt.join(timeout=6.0)
 
     with _browser_lock:
         if _browser_context:
@@ -309,6 +712,9 @@ def _close_browser():
                 pass
             _playwright_instance = None
             _browser_instance = None
+        _launch_thread = None
+        _launch_close_event = None
+        _launch_state.update({"running": False, "logged_in": False, "url": ""})
 
 
 def _is_logged_in(page) -> bool:
@@ -366,11 +772,55 @@ def _wait_for_login(page, q: queue.Queue, timeout: int = 300) -> bool:
 
 # --- Scraping Logic -----------------------------------------------------------
 
-def _navigate_to_unshipped(page, q: queue.Queue) -> bool:
-    """Navigate to the Unshipped orders tab."""
+def _try_set_100_per_page(page) -> None:
+    """Attempt to select 100 results per page if a visible page-size <select> exists."""
     try:
-        # Go to orders page if not already there
-        if "orders-v3" not in page.url:
+        selects = page.locator("select")
+        for i in range(min(selects.count(), 8)):
+            sel = selects.nth(i)
+            try:
+                if not sel.is_visible():
+                    continue
+            except Exception:
+                continue
+            opts_data = sel.evaluate(
+                """el => Array.from(el.options || []).map(o => ({
+                    val: (o.value || '').trim(),
+                    txt: (o.textContent || '').trim()
+                }))"""
+            )
+            target_val = None
+            for od in (opts_data or []):
+                if od["val"] == "100" or re.search(r"\b100\b", od["txt"]):
+                    if any(
+                        o["val"] in ("15", "25", "50") or re.search(r"\b(?:15|25|50)\b", o["txt"])
+                        for o in opts_data
+                    ):
+                        target_val = od["val"] or od["txt"]
+                        break
+            if target_val is not None:
+                cur_val = str(sel.input_value() or "").strip()
+                if cur_val != target_val:
+                    sel.select_option(target_val, timeout=3000)
+                    time.sleep(1.2)
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=6000)
+                    except Exception:
+                        pass
+                    try:
+                        page.wait_for_selector("a[href*='orders-v3/order/']", timeout=8000)
+                    except Exception:
+                        pass
+                return
+    except Exception:
+        pass
+
+
+def _navigate_to_unshipped(page, q: queue.Queue) -> bool:
+    """Navigate to the Unshipped orders tab (starting from page 1)."""
+    try:
+        # Go to orders page if not on orders list (e.g. blank or single order detail URL)
+        if "orders-v3" not in page.url or "/orders-v3/order/" in page.url:
             page.goto(ORDERS_URL, wait_until="domcontentloaded", timeout=20000)
             time.sleep(2)
 
@@ -394,6 +844,8 @@ def _navigate_to_unshipped(page, q: queue.Queue) -> bool:
                 time.sleep(2)
         except Exception:
             pass
+
+        _try_set_100_per_page(page)
 
         # Verify we can see orders (page loaded successfully)
         time.sleep(1)
@@ -438,108 +890,413 @@ def _extract_ship_day(ship_text: str) -> str | None:
     return None
 
 
-def _scrape_order_list(page, ship_day: str, q: queue.Queue) -> list[dict]:
-    """Scrape all orders from the unshipped orders page and filter by ship day.
-    
+def _parse_pagination_snapshot(body_text: str, btn_texts: list[str] | None = None,
+                               current_url: str = "", active_page: int = 0) -> dict:
+    """Parse Seller Central pagination range, total orders, and total pages."""
+    start_idx = 0
+    end_idx = 0
+    total_orders = 0
+    m = re.search(
+        r"Showing\s+orders\s+(\d+)\s*[-–]\s*(\d+)\s+of\s+([\d,]+)\s+total\s+orders",
+        body_text or "",
+        re.IGNORECASE,
+    )
+    if m:
+        start_idx = int(m.group(1))
+        end_idx = int(m.group(2))
+        total_orders = int(m.group(3).replace(",", ""))
+
+    max_btn_page = 1
+    for txt in (btn_texts or []):
+        for num in re.findall(r"\b(\d+)\b", str(txt)):
+            val = int(num)
+            if 1 <= val <= 5000 and val > max_btn_page:
+                max_btn_page = val
+
+    url_page = 1
+    if current_url:
+        m_pg = re.search(r"[?&]page=(\d+)", current_url)
+        if m_pg:
+            url_page = max(1, int(m_pg.group(1)))
+
+    cur_page = max(active_page or 0, url_page)
+    per_page = 0
+    if start_idx > 0 and end_idx >= start_idx:
+        if total_orders == 0 or end_idx < total_orders:
+            # Non-final page: full page span gives exact per_page
+            per_page = end_idx - start_idx + 1
+        elif start_idx == 1:
+            # Single page containing all orders
+            per_page = end_idx
+        elif cur_page > 1:
+            # Last page: infer per_page from orders before this page
+            per_page = max(1, (start_idx - 1) // (cur_page - 1))
+
+    if total_orders > 0 and per_page > 0:
+        calc_pages = math.ceil(total_orders / per_page)
+    else:
+        calc_pages = 1
+
+    total_pages = max(1, calc_pages, max_btn_page, cur_page)
+    return {
+        "start_idx": start_idx,
+        "end_idx": end_idx,
+        "total_orders": total_orders,
+        "per_page": per_page,
+        "total_pages": total_pages,
+        "url_page": url_page,
+    }
+
+
+def _get_list_page_info(page) -> dict:
+    """Read pagination metadata, order IDs on the current page, and Next button state."""
+    try:
+        raw = page.evaluate(
+            """() => {
+                const links = Array.from(document.querySelectorAll("a[href*='orders-v3/order/']"));
+                const oids = [];
+                const seen = new Set();
+                for (const a of links) {
+                    const href = a.getAttribute('href') || '';
+                    const m = href.match(/(\\d{3}-\\d{7}-\\d{7})/);
+                    if (m && !seen.has(m[1])) {
+                        seen.add(m[1]);
+                        oids.push(m[1]);
+                    }
+                }
+                const pgEls = Array.from(document.querySelectorAll(
+                    'ul.a-pagination li, .a-pagination a, [class*="pagination"] button, ' +
+                    '[class*="pagination"] a, nav[aria-label*="pagination" i] a, nav[aria-label*="pagination" i] button'
+                ));
+                const btnTexts = pgEls.map(el => (el.innerText || '').trim()).filter(Boolean);
+                let activePage = 0;
+                const activeEl = document.querySelector(
+                    'ul.a-pagination li.a-selected, [aria-current="page"]'
+                );
+                if (activeEl) {
+                    const am = (activeEl.innerText || '').trim().match(/\\b(\\d+)\\b/);
+                    if (am) activePage = parseInt(am[1], 10);
+                }
+                const isDisabled = el => {
+                    if (!el) return true;
+                    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return true;
+                    if (el.classList.contains('a-disabled') || el.classList.contains('disabled')) return true;
+                    const li = el.closest('li');
+                    if (li && (li.classList.contains('a-disabled') || li.classList.contains('disabled'))) return true;
+                    return false;
+                };
+                const isVisible = el => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                let hasNext = false;
+                for (const el of pgEls) {
+                    const txt = (el.innerText || '').trim();
+                    if (/\\bnext\\b/i.test(txt) && isVisible(el) && !isDisabled(el)) {
+                        hasNext = true;
+                        break;
+                    }
+                }
+                if (!hasNext) {
+                    const last = document.querySelector('ul.a-pagination li.a-last:not(.a-disabled)');
+                    if (last && isVisible(last)) hasNext = true;
+                }
+                return {
+                    body_text: document.body ? document.body.innerText : '',
+                    btn_texts: btnTexts,
+                    active_page: activePage,
+                    page_order_ids: oids,
+                    has_next: hasNext,
+                    url: window.location.href || '',
+                };
+            }"""
+        )
+    except Exception:
+        return {
+            "start_idx": 0, "end_idx": 0, "total_orders": 0, "per_page": 0,
+            "total_pages": 1, "url_page": 1, "page_order_ids": [], "has_next": False,
+        }
+
+    info = _parse_pagination_snapshot(
+        raw.get("body_text") or "",
+        raw.get("btn_texts") or [],
+        raw.get("url") or "",
+        active_page=int(raw.get("active_page") or 0),
+    )
+    info["page_order_ids"] = raw.get("page_order_ids") or []
+    info["has_next"] = bool(raw.get("has_next"))
+    return info
+
+
+def _build_page_url(current_url: str, page_num: int) -> str | None:
+    """Return `current_url` with `page=<page_num>` updated, or None if not an orders-v3 URL."""
+    if not current_url or "orders-v3" not in current_url or "/orders-v3/order/" in current_url:
+        return None
+    parts = urlsplit(current_url)
+    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() != "page"]
+    params.append(("page", str(page_num)))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
+
+
+def _go_to_next_orders_page(page, next_page: int, prev_oids: set[str],
+                             prev_range: tuple[int, int], task_id: str | None = None) -> bool:
+    """Advance Seller Central orders list to `next_page`.
+    Tries clicking the enabled Next/page button first to preserve active tabs/filters,
+    and falls back to updating `?page=<next_page>` in the URL if needed."""
+
+    def _page_changed(info: dict) -> bool:
+        new_oids = set(info.get("page_order_ids") or [])
+        if not new_oids:
+            return False
+        new_range = (info.get("start_idx", 0), info.get("end_idx", 0))
+        if new_range[0] > 0 and new_range != prev_range:
+            return True
+        if prev_oids and bool(new_oids - prev_oids):
+            return True
+        return False
+
+    # Strategy 1: Mark & click enabled Next / page-number element in pagination UI
+    marked = False
+    try:
+        marked = bool(page.evaluate(
+            """(nextPgStr) => {
+                document.querySelectorAll('[data-pixluv-next-page]').forEach(el => {
+                    el.removeAttribute('data-pixluv-next-page');
+                });
+                const isDisabled = el => {
+                    if (!el) return true;
+                    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return true;
+                    if (el.classList.contains('a-disabled') || el.classList.contains('disabled')) return true;
+                    const li = el.closest('li');
+                    if (li && (li.classList.contains('a-disabled') || li.classList.contains('disabled'))) return true;
+                    return false;
+                };
+                const isVisible = el => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                // 1a. Classic AUI Next link
+                const auiNext = document.querySelector('ul.a-pagination li.a-last:not(.a-disabled) a')
+                             || document.querySelector('ul.a-pagination li.a-last:not(.a-disabled)');
+                if (auiNext && isVisible(auiNext) && !isDisabled(auiNext)) {
+                    auiNext.setAttribute('data-pixluv-next-page', '1');
+                    return true;
+                }
+                // 1b. Pagination Next button/link
+                const pgEls = Array.from(document.querySelectorAll(
+                    '[class*="pagination"] a, [class*="pagination"] button, ' +
+                    'nav[aria-label*="pagination" i] a, nav[aria-label*="pagination" i] button, ' +
+                    'ul.a-pagination a, ul.a-pagination button'
+                ));
+                for (const el of pgEls) {
+                    const txt = (el.innerText || '').trim();
+                    if (/\\bnext\\b/i.test(txt) && isVisible(el) && !isDisabled(el)) {
+                        el.setAttribute('data-pixluv-next-page', '1');
+                        return true;
+                    }
+                }
+                // 1c. Exact next page number button/link
+                for (const el of pgEls) {
+                    const txt = (el.innerText || '').trim();
+                    if (txt === nextPgStr && isVisible(el) && !isDisabled(el)) {
+                        el.setAttribute('data-pixluv-next-page', '1');
+                        return true;
+                    }
+                }
+                return false;
+            }""",
+            str(next_page),
+        ))
+    except Exception:
+        marked = False
+
+    if marked:
+        try:
+            btn = page.locator("[data-pixluv-next-page='1']").first
+            btn.scroll_into_view_if_needed()
+            btn.click(timeout=5000)
+
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                if task_id and _is_stopped(task_id):
+                    return False
+                time.sleep(0.35)
+                info = _get_list_page_info(page)
+                if _page_changed(info):
+                    time.sleep(0.6)
+                    return True
+        except Exception as exc:
+            log.warning("Click pagination to page %d failed, trying URL fallback: %s", next_page, exc)
+
+    # Strategy 2: URL navigation fallback (?page=next_page)
+    next_url = _build_page_url(page.url, next_page)
+    if next_url:
+        try:
+            page.goto(next_url, wait_until="domcontentloaded", timeout=20000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=6000)
+            except Exception:
+                pass
+            try:
+                page.wait_for_selector("a[href*='orders-v3/order/']", timeout=10000)
+            except Exception:
+                pass
+            time.sleep(1)
+            info = _get_list_page_info(page)
+            if _page_changed(info):
+                return True
+        except Exception as exc:
+            log.warning("URL pagination to page %d failed: %s", next_page, exc)
+
+    return False
+
+
+def _scrape_order_list(page, ship_day: str, q: queue.Queue,
+                       task_id: str | None = None,
+                       scan_meta: dict | None = None) -> list[dict]:
+    """Scrape all matching orders across all available pages of unshipped orders.
+
     Returns list of dicts: {order_id, order_id_4, ship_day, items: [{title, variant, order_item_id}]}
     """
     orders = []
-
-    _emit(q, stage="scan", pct=5, detail="Scanning unshipped orders...", done=False)
-
-    # Wait for the orders table to load
-    try:
-        page.wait_for_selector(
-            "a[href*='orders-v3/order/']",
-            timeout=10000
-        )
-
-    except Exception:
-        pass
-
-    time.sleep(1)
-
-    # Strategy: Find all order rows by looking for order ID links
-    # Amazon order IDs are in format: XXX-XXXXXXX-XXXXXXX
-    order_links = page.locator("a[href*='orders-v3/order/']")
-    link_count = order_links.count()
     seen_ids = set()
+    pages_scanned = 0
+    max_pages = 100
 
-    for li in range(link_count):
+    for page_num in range(1, max_pages + 1):
+        if task_id and _is_stopped(task_id):
+            break
+
+        # Wait for the orders table to load on this page
         try:
-            link_el = order_links.nth(li)
-            href = link_el.get_attribute("href") or ""
-            # Extract order ID from href
-            m = re.search(r"(\d{3}-\d{7}-\d{7})", href)
-            if not m:
-                continue
-            order_id = m.group(1)
+            page.wait_for_selector(
+                "a[href*='orders-v3/order/']",
+                timeout=10000
+            )
+        except Exception:
+            pass
 
-            # Skip duplicates (same order ID may appear multiple times on page)
-            if order_id in seen_ids:
-                continue
-            seen_ids.add(order_id)
+        time.sleep(1)
 
-            order_id_4 = order_id[-4:]
+        page_info = _get_list_page_info(page)
+        total_pages_est = max(page_num, page_info.get("total_pages", 1))
+        page_oids_before = set(page_info.get("page_order_ids") or [])
+        range_before = (page_info.get("start_idx", 0), page_info.get("end_idx", 0))
 
-            # Navigate up to the closest <tr> ancestor for THIS order only
-            row = link_el.locator("xpath=ancestor::tr[1]")
-            if row.count() == 0:
-                # Fallback: try a smaller parent container
-                row = link_el.locator("xpath=ancestor::div[1]")
+        if page_num > 1 and not page_oids_before:
+            log.info("Page %d returned no order links; stopping pagination.", page_num)
+            break
+
+        pages_scanned = page_num
+        if total_pages_est > 1 or page_num > 1:
+            _emit(q, stage="scan", pct=min(10, 5 + page_num),
+                  detail=f"Scanning unshipped orders (Page {page_num}/{total_pages_est})...",
+                  done=False)
+        else:
+            _emit(q, stage="scan", pct=5, detail="Scanning unshipped orders...", done=False)
+
+        # Find all order rows by looking for order ID links on this page
+        order_links = page.locator("a[href*='orders-v3/order/']")
+        link_count = order_links.count()
+        page_matched = 0
+
+        for li in range(link_count):
+            try:
+                link_el = order_links.nth(li)
+                href = link_el.get_attribute("href") or ""
+                m = re.search(r"(\d{3}-\d{7}-\d{7})", href)
+                if not m:
+                    continue
+                order_id = m.group(1)
+
+                # Skip duplicates (same order ID across links or across pages)
+                if order_id in seen_ids:
+                    continue
+                seen_ids.add(order_id)
+
+                order_id_4 = order_id[-4:]
+
+                # Navigate up to the closest <tr> ancestor for THIS order only
+                row = link_el.locator("xpath=ancestor::tr[1]")
                 if row.count() == 0:
+                    row = link_el.locator("xpath=ancestor::div[1]")
+                    if row.count() == 0:
+                        continue
+
+                row_text = row.first.inner_text()
+
+                # Extract ship date from THIS row's text only
+                detected_day = _extract_ship_day(row_text)
+
+                # Extract product title from THIS row
+                product_link = row.first.locator(
+                    "a[href*='catalog'], a[href*='product'], "
+                    "td:nth-child(4) a, td:nth-child(5) a"
+                )
+                title = ""
+                if product_link.count() > 0:
+                    title = product_link.first.inner_text().strip()
+
+                if not title:
+                    title_m = re.search(
+                        r'((?:PixLuv|Pixluv|PIXLUV)[^\|]{10,})',
+                        row_text, re.IGNORECASE
+                    )
+                    if title_m:
+                        title = title_m.group(1).strip()
+
+                variant = _detect_variant_from_title(title) if title else "4x3"
+                items = [{"title": title[:150], "variant": variant}] if title else []
+
+                if detected_day and detected_day.lower() != ship_day.lower():
+                    log.info("  SKIP %s (ship: %s != %s)", order_id, detected_day, ship_day)
                     continue
 
-            row_text = row.first.inner_text()
+                if not detected_day and not items:
+                    continue
 
-            # Extract ship date from THIS row's text only
-            detected_day = _extract_ship_day(row_text)
+                orders.append({
+                    "order_id": order_id,
+                    "order_id_4": order_id_4,
+                    "ship_day": detected_day,
+                    "items": items,
+                    "ship_text": row_text[:200],
+                })
+                page_matched += 1
 
-            # Extract product title from THIS row
-            # Look for the product title link in this row
-            product_link = row.first.locator(
-                "a[href*='catalog'], a[href*='product'], "
-                "td:nth-child(4) a, td:nth-child(5) a"
-            )
-            title = ""
-            if product_link.count() > 0:
-                title = product_link.first.inner_text().strip()
-
-            # If no product link found, try to extract title from row text
-            if not title:
-                # Look for PixLuv/PIXLUV pattern in row text
-                title_m = re.search(
-                    r'((?:PixLuv|Pixluv|PIXLUV)[^\|]{10,})',
-                    row_text, re.IGNORECASE
-                )
-                if title_m:
-                    title = title_m.group(1).strip()
-
-            # Detect variant from this order's product title
-            variant = _detect_variant_from_title(title) if title else "4x3"
-            items = [{"title": title[:150], "variant": variant}] if title else []
-
-            if detected_day and detected_day.lower() != ship_day.lower():
-                log.info("  SKIP %s (ship: %s != %s)", order_id, detected_day, ship_day)
+            except Exception as e:
+                log.warning("Error processing order link %d on page %d: %s", li, page_num, e)
                 continue
 
-            # If no day detected and no product info, skip
-            if not detected_day and not items:
-                continue
+        log.info("Page %d/%d: scanned %d orders (%d matched '%s')",
+                 page_num, total_pages_est, len(page_oids_before), page_matched, ship_day)
 
-            orders.append({
-                "order_id": order_id,
-                "order_id_4": order_id_4,
-                "ship_day": detected_day,
-                "items": items,
-                "ship_text": row_text[:200],
-            })
+        # Determine if more pages are available
+        end_idx = page_info.get("end_idx", 0)
+        total_orders_avail = page_info.get("total_orders", 0)
+        if total_orders_avail > 0 and end_idx > 0:
+            if end_idx >= total_orders_avail:
+                break
+        elif not page_info.get("has_next") and page_num >= page_info.get("total_pages", 1):
+            break
 
-        except Exception as e:
-            log.warning("Error processing order link %d: %s", li, e)
-            continue
+        if task_id and _is_stopped(task_id):
+            break
+
+        next_page = page_num + 1
+        _emit(q, stage="scan", pct=min(10, 5 + page_num),
+              detail=f"Moving to unshipped orders page {next_page}/{max(total_pages_est, next_page)}...",
+              done=False)
+        if not _go_to_next_orders_page(page, next_page, page_oids_before, range_before, task_id=task_id):
+            log.warning("Could not advance beyond page %d; stopping pagination.", page_num)
+            break
+
+    if scan_meta is not None:
+        scan_meta["pages_scanned"] = max(1, pages_scanned)
+
     log.info("=" * 60)
-    log.info("SCAN RESULTS: %d orders matched ship day '%s'", len(orders), ship_day)
+    log.info("SCAN RESULTS: %d orders matched ship day '%s' across %d page(s)",
+             len(orders), ship_day, max(1, pages_scanned))
     log.info("-" * 60)
     for i, o in enumerate(orders, 1):
         variants = ", ".join(it.get("variant", "?") for it in o.get("items", [])) or "?"
@@ -548,7 +1305,7 @@ def _scrape_order_list(page, ship_day: str, q: queue.Queue) -> list[dict]:
     log.info("=" * 60)
 
     _emit(q, stage="scan", pct=10,
-          detail=f"Found {len(orders)} orders matching ship day '{ship_day}'",
+          detail=f"Found {len(orders)} orders matching ship day '{ship_day}' ({max(1, pages_scanned)} page(s))",
           done=False)
 
     return orders
@@ -577,8 +1334,9 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
 
     time.sleep(2)
 
-    # Extract "Ship to" name
+    # Extract "Ship to" name & shipping address block
     ship_to_name = None
+    ship_to_address = ""
     try:
         # The "Ship to" section contains the recipient name
         # Look for the Ship to heading and get the name below it
@@ -601,6 +1359,14 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
                            not re.match(r"^\d", candidate) and \
                            len(candidate) < 50:
                             ship_to_name = candidate
+                            addr_parts = []
+                            for al in lines[i + 2:]:
+                                low_al = al.lower()
+                                if any(k in low_al for k in ("contact buyer", "more details", "see all", "phone", "address type")):
+                                    break
+                                addr_parts.append(al)
+                            if addr_parts:
+                                ship_to_address = ", ".join(addr_parts[:6])
                             break
     except Exception as e:
         log.warning("Could not extract Ship To name: %s", e)
@@ -849,12 +1615,19 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
     log.info("Order %s: name=%s, ship_day=%s, items=%d",
              order_id, ship_to_name, ship_day, len(items))
 
-    # --- WhatsApp order detection ---
+    # --- WhatsApp order detection + non-WhatsApp Customisations phone ---
     # After items are extracted (and "Show more" has been clicked),
-    # check if the page contains the WhatsApp pattern
+    # check if the page contains the WhatsApp pattern or Customisations WhatsApp phone
     whatsapp_info = None
+    custom_phone = "-"
+    order_dates = {"purchase_date": "", "ship_by_date": "", "deliver_by_date": "", "ship_date": ""}
     try:
         page_text = page.inner_text("body")
+        try:
+            import customer_tracking as _ct
+            order_dates = _ct.extract_amazon_order_dates(page_text)
+        except Exception:
+            pass
         # Pattern: "SEND PHOTOS WITHIN 1 HOUR: <number>"
         wa_match = re.search(
             r"(?:SEND\s+PHOTOS\s+WITHIN\s+1\s+HOUR|we\s+can\s+contact\s+you\s+easily)[:\s]*(\d{7,15})?",
@@ -876,20 +1649,34 @@ def _get_order_details(page, order_id: str, q: queue.Queue) -> dict | None:
             }
             log.info("Order %s is a WhatsApp order: number=%s, component=%s",
                      order_id, wa_number, included_component)
+
+        try:
+            import customer_tracking as _ct
+            custom_phone = _ct.extract_amazon_custom_phone(page_text)
+        except Exception:
+            custom_phone = "-"
     except Exception as e:
         log.warning("WhatsApp detection error for %s: %s", order_id, e)
 
     return {
         "name": ship_to_name,
+        "address": ship_to_address,
         "ship_day": ship_day,
         "items": items,
         "whatsapp": whatsapp_info,
+        "custom_phone": custom_phone,
+        "purchase_date": order_dates.get("purchase_date", ""),
+        "ship_by_date": order_dates.get("ship_by_date", ""),
+        "deliver_by_date": order_dates.get("deliver_by_date", ""),
+        "ship_date": order_dates.get("ship_date") or order_dates.get("ship_by_date", ""),
     }
 
 
-def _save_deferred_downloads(deferred: list) -> None:
+def _save_deferred_downloads(deferred: list) -> dict[str, list[str]]:
     """Save downloads queued by _download_zip_for_item(deferred=...).
-    Must run on the thread that owns their browser, before it closes."""
+    Must run on the thread that owns their browser, before it closes.
+    Returns {order_id: [error_reason, ...]} for any failed saves."""
+    failures: dict[str, list[str]] = {}
     for dl, folder, oid, oiid in deferred:
         try:
             filename = dl.suggested_filename or f"{oid}_{oiid}.zip"
@@ -897,7 +1684,9 @@ def _save_deferred_downloads(deferred: list) -> None:
             log.info("Download saved: %s → %s", filename, folder)
         except Exception as ex:
             log.error("Background save failed for %s: %s", oid, ex)
+            failures.setdefault(oid, []).append(f"Zip save failed ({oiid}): {ex}")
     deferred.clear()
+    return failures
 
 
 def _download_zip_for_item(page, order_id: str, order_item_id: str,
@@ -955,13 +1744,15 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
 
         # Set up download handling
 
-        def _save_download(dl, folder, oid, oiid):
+        def _save_download(dl, folder, oid, oiid) -> bool:
             try:
                 filename = dl.suggested_filename or f"{oid}_{oiid}.zip"
                 dl.save_as(str(folder / filename))
                 log.info("Download saved: %s -> %s", filename, folder)
+                return True
             except Exception as ex:
                 log.error("Background save failed for %s: %s", oid, ex)
+                return False
 
         with page.expect_download(timeout=30000) as download_info:
             download_btn.first.click()
@@ -972,7 +1763,8 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
             deferred.append((download, dest_folder, order_id, order_item_id))
             log.info("Download started for order %s, saving after this tab's batch", order_id)
         elif wait:
-            _save_download(download, dest_folder, order_id, order_item_id)
+            if not _save_download(download, dest_folder, order_id, order_item_id):
+                return False
             log.info("Download completed (sync) for order %s", order_id)
         else:
             save_thread = threading.Thread(
@@ -1001,7 +1793,8 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
                     deferred.append((download, dest_folder, order_id, order_item_id))
                     log.info("Fallback download started: %s", order_id)
                 elif wait:
-                    _save_download(download, dest_folder, order_id, order_item_id)
+                    if not _save_download(download, dest_folder, order_id, order_item_id):
+                        return False
                     log.info("Fallback download completed (sync): %s", order_id)
                 else:
                     save_thread = threading.Thread(
@@ -1019,154 +1812,20 @@ def _download_zip_for_item(page, order_id: str, order_item_id: str,
         return False
 
 
-def _generate_report(base_folder: Path, results: list[dict], ship_day: str,
-                     total_orders: int, downloaded: int, skipped: int, errors: int,
-                     elapsed: float, dup_warnings: list = None):
-    """Generate a summary report file in the base folder. Overwrites each time."""
-    from datetime import datetime
-
-    if dup_warnings is None:
-        dup_warnings = []
-
-    report_path = base_folder / REPORT_FILENAME
-
-    # Load previously processed order IDs from existing report
-    previously_processed = _parse_report_order_ids(base_folder)
-
-    # Add newly processed orders (downloaded or errored - not skipped-from-report ones)
-    all_processed = set(previously_processed)
-    for r in results:
-        if r.get("status") != "skipped":
-            all_processed.add(r.get("order_id", ""))
-    all_processed.discard("")
-
-    lines = []
-    lines.append("=" * 70)
-    lines.append("       AMAZON ORDER DOWNLOAD REPORT")
-    lines.append("=" * 70)
-    lines.append(f"  Last Updated: {datetime.now().strftime('%d %b %Y, %I:%M %p')}")
-    lines.append(f"  Ship Day    : {ship_day}")
-    lines.append(f"  Base Folder : {base_folder}")
-    lines.append("")
-    lines.append("-" * 70)
-    lines.append("  LAST RUN SUMMARY")
-    lines.append("-" * 70)
-    lines.append(f"  Total orders this run        : {total_orders}")
-    lines.append(f"  Downloaded (new)             : {downloaded}")
-    lines.append(f"  Skipped (already in report)  : {skipped}")
-    lines.append(f"  Errors                       : {errors}")
-    lines.append(f"  Time Taken                   : {elapsed}s")
-    lines.append("")
-
-    # Regular orders list with detail
-    lines.append("-" * 70)
-    lines.append(f"  ALL PROCESSED ORDERS ({len(all_processed)})")
-    lines.append("-" * 70)
-    for i, oid in enumerate(sorted(all_processed), 1):
-        # Find name and variant info from results
-        detail = ""
-        for r in results:
-            if r.get("order_id") == oid:
-                name = r.get("name", "")
-                variants = r.get("variants", [])
-                if name and name != "?":
-                    detail = f" | {name}"
-                    if variants:
-                        detail += f" | {', '.join(variants)}"
-                break
-        lines.append(f"  {i:3}. {oid}{detail}")
-    if not all_processed:
-        lines.append("  (none)")
-    lines.append("")
-
-    # -- This run's newly processed orders --
-    new_results = [r for r in results if r.get("status") != "skipped"]
-    if new_results:
-        lines.append("-" * 70)
-        lines.append(f"  THIS RUN - NEWLY PROCESSED ({len(new_results)})")
-        lines.append("-" * 70)
-        for i, r in enumerate(new_results, 1):
-            oid = r.get("order_id", "?")
-            name = r.get("name", "?")
-            variants = ", ".join(r.get("variants", []))
-            status = r.get("status", "?")
-            lines.append(f"  {i:3}. {oid} | {name} | {variants} | {status}")
-        lines.append("")
-
-    # Orders with multiple variants or quantity > 1
-    multi_variant_orders = []
-    high_qty_orders = []
-    for r in results:
-        variants = r.get("variants", [])
-        if len(variants) > 1:
-            multi_variant_orders.append(r)
-        # Check quantity from items
-        for item in r.get("items_detail", []):
-            if item.get("quantity", 1) > 1:
-                high_qty_orders.append(r)
-                break
-
-    if multi_variant_orders or high_qty_orders or dup_warnings:
-        lines.append("-" * 70)
-        lines.append("  SPECIAL ATTENTION")
-        lines.append("-" * 70)
-        if multi_variant_orders:
-            lines.append("")
-            lines.append("  Orders with MULTIPLE VARIANTS:")
-            for r in multi_variant_orders:
-                name = r.get("name", "?")
-                oid = r.get("order_id", "?")[-4:]
-                variants = r.get("variants", [])
-                lines.append(f"    • {name}-{oid} -> Variants: {', '.join(variants)}")
-
-        if high_qty_orders:
-            lines.append("")
-            lines.append("  Orders with QUANTITY > 1:")
-            for r in high_qty_orders:
-                name = r.get("name", "?")
-                oid = r.get("order_id", "?")[-4:]
-                for item in r.get("items_detail", []):
-                    qty = item.get("quantity", 1)
-                    if qty > 1:
-                        variant = item.get("variant", "4x3")
-                        lines.append(f"    • {name}-{oid} ({variant}) -> Qty: {qty}")
-        if dup_warnings:
-            lines.append("")
-            lines.append("  ⚠ DUPLICATE LAST-4 ORDER IDs (verify manually):")
-            for oid4, oid_list in dup_warnings:
-                lines.append(f"    • Last-4 '{oid4}' shared by:")
-                for oid in oid_list:
-                    lines.append(f"        {oid}")
-
-        lines.append("")
-    # WhatsApp orders (folder-based, still useful info)
-    wa_folders = []
+def _scan_folder_state(base_folder: Path) -> tuple[list[str], list[str], list[tuple[str, int]]]:
+    """Inspect WhatsApp folders, empty folders, and multi-zip folders inside base_folder."""
+    wa_folders: list[str] = []
     wa_dir = base_folder / "WhatsApp"
     if wa_dir.exists():
         for d in sorted(wa_dir.iterdir()):
             if d.is_dir():
                 wa_folders.append(d.name)
 
-    if wa_folders:
-        lines.append("-" * 70)
-        lines.append(f"  WHATSAPP ORDERS ({len(wa_folders)})")
-        lines.append("-" * 70)
-        for i, fname in enumerate(wa_folders, 1):
-            lines.append(f"  {i:3}. {fname}")
-        lines.append("")
-
-    # --- Scan order folders for issues (empty / multiple zips) ---
-    empty_folders = []
-    multi_zip_folders = []
+    empty_folders: list[str] = []
+    multi_zip_folders: list[tuple[str, int]] = []
     for d in sorted(base_folder.iterdir(), key=lambda x: x.name.lower()):
-        if not d.is_dir():
+        if not d.is_dir() or d.name.lower() in ("whatsapp",):
             continue
-
-        # Skip WhatsApp folder and non-order folders
-        if d.name.lower() in ("whatsapp",):
-            continue
-
-        # Check folder contents
         contents = list(d.iterdir())
         if not contents:
             empty_folders.append(d.name)
@@ -1175,32 +1834,440 @@ def _generate_report(base_folder: Path, results: list[dict], ship_day: str,
             if len(zip_files) > 1 and all(f.suffix.lower() == ".zip" for f in contents if f.is_file()):
                 multi_zip_folders.append((d.name, len(zip_files)))
 
+    return wa_folders, empty_folders, multi_zip_folders
+
+
+def _compute_special_attention(entries: list[dict], dup_warnings: list | None = None) -> tuple[list[dict], list[dict], list]:
+    """Identify multi-variant orders, quantity > 1 orders, and duplicate last-4 IDs."""
+    multi_variant_orders = []
+    high_qty_orders = []
+    by_id4: dict[str, list[str]] = {}
+
+    for r in entries:
+        oid = r.get("order_id", "")
+        variants = r.get("variants", [])
+        if len(variants) > 1:
+            multi_variant_orders.append(r)
+        for item in r.get("items_detail", []):
+            if int(item.get("quantity", 1) or 1) > 1:
+                high_qty_orders.append(r)
+                break
+        if oid and len(oid) >= 4:
+            by_id4.setdefault(oid[-4:], []).append(oid)
+
+    if dup_warnings is None:
+        dup_warnings = [
+            (oid4, sorted(set(oid_list)))
+            for oid4, oid_list in sorted(by_id4.items())
+            if len(set(oid_list)) > 1
+        ]
+
+    return multi_variant_orders, high_qty_orders, dup_warnings
+
+
+def _format_special_attention_lines(multi_variant_orders: list[dict],
+                                    high_qty_orders: list[dict],
+                                    dup_warnings: list) -> list[str]:
+    """Format SPECIAL ATTENTION section lines."""
+    if not (multi_variant_orders or high_qty_orders or dup_warnings):
+        return []
+
+    lines = [
+        "-" * 70,
+        "  SPECIAL ATTENTION",
+        "-" * 70,
+    ]
+    if multi_variant_orders:
+        lines.append("")
+        lines.append("  Orders with MULTIPLE VARIANTS:")
+        for r in multi_variant_orders:
+            name = r.get("name", "?")
+            oid4 = r.get("order_id", "?")[-4:]
+            variants = r.get("variants", [])
+            lines.append(f"    • {name}-{oid4} -> Variants: {', '.join(variants)}")
+
+    if high_qty_orders:
+        lines.append("")
+        lines.append("  Orders with QUANTITY > 1:")
+        for r in high_qty_orders:
+            name = r.get("name", "?")
+            oid4 = r.get("order_id", "?")[-4:]
+            for item in r.get("items_detail", []):
+                qty = int(item.get("quantity", 1) or 1)
+                if qty > 1:
+                    variant = item.get("variant", "4x3")
+                    lines.append(f"    • {name}-{oid4} ({variant}) -> Qty: {qty}")
+
+    if dup_warnings:
+        lines.append("")
+        lines.append("  ⚠ DUPLICATE LAST-4 ORDER IDs (verify manually):")
+        for oid4, oid_list in dup_warnings:
+            lines.append(f"    • Last-4 '{oid4}' shared by:")
+            for oid in oid_list:
+                lines.append(f"        {oid}")
+
+    lines.append("")
+    return lines
+
+
+def _format_wa_and_alert_lines(wa_folders: list[str], empty_folders: list[str],
+                               multi_zip_folders: list[tuple[str, int]]) -> list[str]:
+    """Format WHATSAPP ORDERS and FOLDER ALERTS section lines."""
+    lines: list[str] = []
+    if wa_folders:
+        lines.append("-" * 70)
+        lines.append(f"  WHATSAPP ORDERS ({len(wa_folders)})")
+        lines.append("-" * 70)
+        for i, fname in enumerate(wa_folders, 1):
+            lines.append(f"  {i:3}. {fname}")
+        lines.append("")
+
     if empty_folders or multi_zip_folders:
         lines.append("-" * 70)
         lines.append("  FOLDER ALERTS")
         lines.append("-" * 70)
-
         if empty_folders:
             lines.append("")
             lines.append(f"  ⚠ EMPTY FOLDERS ({len(empty_folders)}) - no files found:")
             for fname in empty_folders:
                 lines.append(f"    • {fname}")
-
         if multi_zip_folders:
             lines.append("")
             lines.append(f"  ⚠ MULTIPLE QUANTITY ORDERS ({len(multi_zip_folders)}) - more than 1 zip:")
             for fname, count in multi_zip_folders:
                 lines.append(f"    • {fname} -> {count} zip files")
-
         lines.append("")
+    return lines
+
+
+def _write_run_report(base_folder: Path, run_num: int, run_label: str, run_filename: str,
+                      now_str: str, ship_day: str, results: list[dict],
+                      total_orders: int, downloaded: int, skipped: int, errors: int,
+                      elapsed: float, pages_scanned: int, stopped: bool,
+                      dup_warnings: list, wa_folders: list[str],
+                      empty_folders: list[str], multi_zip_folders: list[tuple[str, int]]) -> Path:
+    """Write the immutable per-run report snapshot (e.g. 1st_run_amazonDownload_report.txt)."""
+    run_path = base_folder / run_filename
+    err_results = [r for r in results if r.get("status") in ("error", "partial_error")]
+    processed_results = [r for r in results if r.get("status") not in ("skipped", "error", "partial_error")]
+    skipped_results = [r for r in results if r.get("status") == "skipped"]
+
+    lines = [
+        "=" * 70,
+        f"       AMAZON ORDER DOWNLOAD REPORT - {run_label.upper()}",
+        "=" * 70,
+        f"  Run Number  : {run_num} ({run_label})",
+        f"  Run Time    : {now_str}",
+        f"  Ship Day    : {ship_day}",
+        f"  Run Status  : {'STOPPED BY USER' if stopped else 'COMPLETED'}",
+        f"  Base Folder : {base_folder}",
+        "",
+        "-" * 70,
+        "  RUN SUMMARY",
+        "-" * 70,
+        f"  Pages scanned                : {pages_scanned}",
+        f"  Total orders this run        : {total_orders}",
+        f"  Downloaded (new / retried)   : {downloaded}",
+        f"  Skipped (already in report)  : {skipped}",
+        f"  Errors                       : {errors}",
+        f"  Time Taken                   : {elapsed}s",
+        "",
+    ]
+
+    if err_results:
+        lines.append("-" * 70)
+        lines.append(f"  THIS RUN - ERRORS / FAILED ORDERS ({len(err_results)})")
+        lines.append("-" * 70)
+        for i, r in enumerate(err_results, 1):
+            oid = r.get("order_id", "?")
+            name = r.get("name", "?")
+            v_disp = _format_variants_display(r.get("variants"), r.get("items_detail")) or "?"
+            status = r.get("status", "error")
+            reason = r.get("reason") or "Unknown error"
+            lines.append(f"  {i:3}. {oid} | {name} | {v_disp} | {status} | {reason}")
+        lines.append("")
+
+    lines.append("-" * 70)
+    lines.append(f"  THIS RUN - PROCESSED ORDERS ({len(processed_results)})")
+    lines.append("-" * 70)
+    for i, r in enumerate(processed_results, 1):
+        oid = r.get("order_id", "?")
+        name = r.get("name", "?")
+        v_disp = _format_variants_display(r.get("variants"), r.get("items_detail")) or "?"
+        status = r.get("status", "done")
+        lines.append(f"  {i:3}. {oid} | {name} | {v_disp} | {status}")
+    if not processed_results:
+        lines.append("  (none)")
+    lines.append("")
+
+    if skipped_results:
+        lines.append("-" * 70)
+        lines.append(f"  THIS RUN - SKIPPED (ALREADY IN REPORT) ({len(skipped_results)})")
+        lines.append("-" * 70)
+        for i, r in enumerate(skipped_results, 1):
+            oid = r.get("order_id", "?")
+            name = r.get("name", "?")
+            v_disp = _format_variants_display(r.get("variants"), r.get("items_detail")) or "?"
+            lines.append(f"  {i:3}. {oid} | {name} | {v_disp} | skipped")
+        lines.append("")
+
+    multi_v, high_q, run_dups = _compute_special_attention(results, dup_warnings=dup_warnings)
+    lines.extend(_format_special_attention_lines(multi_v, high_q, run_dups))
+    lines.extend(_format_wa_and_alert_lines(wa_folders, empty_folders, multi_zip_folders))
+    lines.extend([
+        "=" * 70,
+        "  END OF REPORT",
+        "=" * 70,
+    ])
+    run_path.write_text("\n".join(lines), encoding="utf-8")
+    return run_path
+
+
+def _generate_report(base_folder: Path, results: list[dict], ship_day: str,
+                     total_orders: int, downloaded: int, skipped: int, errors: int,
+                     elapsed: float, dup_warnings: list = None,
+                     pages_scanned: int = 1, stopped: bool = False,
+                     prior_state: dict | None = None):
+    """Write both the versioned per-run report (e.g. 1st_run_amazonDownload_report.txt)
+    and the updated combined master report (amazonDownload_report.txt)."""
+    from datetime import datetime
+
+    report_path = base_folder / REPORT_FILENAME
+
+    # Load combined history/state from existing amazonDownload_report.txt before archiving
+    state = prior_state if prior_state is not None else _load_report_state(base_folder)
+    run_num = _next_run_number_and_archive_legacy(base_folder)
+    ord_str = _ordinal(run_num)
+    run_label = f"{ord_str} run"
+    run_filename = f"{ord_str}_run_{REPORT_FILENAME}"
+    now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+
+    wa_folders, empty_folders, multi_zip_folders = _scan_folder_state(base_folder)
+
+    # 1. Write immutable per-run report snapshot
+    run_path = _write_run_report(
+        base_folder=base_folder,
+        run_num=run_num,
+        run_label=run_label,
+        run_filename=run_filename,
+        now_str=now_str,
+        ship_day=ship_day,
+        results=results,
+        total_orders=total_orders,
+        downloaded=downloaded,
+        skipped=skipped,
+        errors=errors,
+        elapsed=elapsed,
+        pages_scanned=pages_scanned,
+        stopped=stopped,
+        dup_warnings=dup_warnings,
+        wa_folders=wa_folders,
+        empty_folders=empty_folders,
+        multi_zip_folders=multi_zip_folders,
+    )
+    log.info("Per-run report written to %s", run_path)
+
+    # 2. Merge current run results into combined state
+    processed_orders = dict(state["processed_orders"])
+    unresolved_errors = dict(state["unresolved_errors"])
+    run_history = list(state["run_history"])
+    error_log = list(state["error_log"])
+    ship_days = list(state["ship_days"])
+    if ship_day and ship_day not in ship_days:
+        ship_days.append(ship_day)
+
+    run_error_notes: list[str] = []
+    for r in results:
+        status = r.get("status", "")
+        if status == "skipped":
+            continue
+        oid = r.get("order_id", "")
+        if not oid:
+            continue
+        name = r.get("name", "?") or "?"
+        variants = r.get("variants") or ([r["variant"]] if r.get("variant") else [])
+        items_detail = r.get("items_detail") or [{"variant": v, "quantity": 1} for v in variants]
+
+        if status in ("done", "whatsapp_created"):
+            processed_orders[oid] = {
+                "order_id": oid,
+                "name": name,
+                "variants": variants,
+                "items_detail": items_detail,
+                "status": status,
+                "run_label": run_label,
+            }
+            if oid in unresolved_errors:
+                unresolved_errors.pop(oid, None)
+            for ev in error_log:
+                if ev.get("order_id") == oid and ev.get("resolution") == "STILL UNRESOLVED":
+                    ev["resolution"] = f"RESOLVED in {run_label}"
+        else:
+            reason = r.get("reason") or "Unknown error"
+            prev_err = unresolved_errors.get(oid, {})
+            failed_runs = list(prev_err.get("failed_runs") or [])
+            if run_label not in failed_runs:
+                failed_runs.append(run_label)
+            best_name = name if name != "?" else prev_err.get("name", "?")
+            best_variants = variants or prev_err.get("variants", [])
+            best_items = items_detail or prev_err.get("items_detail", [])
+            unresolved_errors[oid] = {
+                "order_id": oid,
+                "name": best_name,
+                "variants": best_variants,
+                "items_detail": best_items,
+                "status": status or "error",
+                "failed_runs": failed_runs,
+                "last_run": run_label,
+                "last_timestamp": now_str,
+                "reason": reason,
+            }
+            error_log.append({
+                "order_id": oid,
+                "name": best_name,
+                "variants": best_variants,
+                "status": status or "error",
+                "run_label": run_label,
+                "timestamp": now_str,
+                "reason": reason,
+                "resolution": "STILL UNRESOLVED",
+            })
+            run_error_notes.append(f"{oid} ({best_name} - {reason})")
+
+    run_history.append({
+        "run_num": run_num,
+        "run_label": run_label,
+        "timestamp": now_str,
+        "ship_day": ship_day,
+        "pages_scanned": pages_scanned,
+        "found": total_orders,
+        "downloaded": downloaded,
+        "skipped": skipped,
+        "errors": errors,
+        "elapsed": elapsed,
+        "report_file": run_filename,
+        "stopped": stopped,
+        "error_notes": run_error_notes,
+    })
+
+    resolved_count = sum(1 for ev in error_log if ev.get("resolution", "").startswith("RESOLVED"))
+    ship_day_line = ship_day if len(ship_days) <= 1 else f"{ship_day} (All runs: {', '.join(ship_days)})"
+
+    lines = [
+        "=" * 70,
+        "       AMAZON ORDER DOWNLOAD REPORT (COMBINED)",
+        "=" * 70,
+        f"  Last Updated: {now_str}",
+        f"  Latest Run  : {run_label} ({run_filename})",
+        f"  Total Runs  : {len(run_history)}",
+        f"  Ship Day    : {ship_day_line}",
+        f"  Base Folder : {base_folder}",
+        "",
+        "-" * 70,
+        f"  LAST RUN SUMMARY ({run_label}{' - STOPPED' if stopped else ''})",
+        "-" * 70,
+        f"  Pages scanned this run       : {pages_scanned}",
+        f"  Total orders this run        : {total_orders}",
+        f"  Downloaded (new)             : {downloaded}",
+        f"  Skipped (already in report)  : {skipped}",
+        f"  Errors                       : {errors}",
+        f"  Time Taken                   : {elapsed}s",
+        f"  Run Report File              : {run_filename}",
+        "",
+        "-" * 70,
+        f"  COMBINED SUMMARY (ALL {len(run_history)} RUNS)",
+        "-" * 70,
+        f"  Total unique processed       : {len(processed_orders)}",
+        f"  Unresolved errors            : {len(unresolved_errors)}",
+        f"  Total error events logged    : {len(error_log)}",
+        f"  Resolved on retry            : {resolved_count}",
+        "",
+        "-" * 70,
+        f"  RUN HISTORY ({len(run_history)})",
+        "-" * 70,
+    ]
+    for i, rh in enumerate(run_history, 1):
+        stop_tag = " | STOPPED" if rh.get("stopped") else ""
+        lines.append(
+            f"  {i:3}. {rh.get('run_label', '?')} | {rh.get('timestamp', '?')} | "
+            f"Ship: {rh.get('ship_day', '?')} | Pages: {rh.get('pages_scanned', 1)} | "
+            f"Found: {rh.get('found', 0)} | New: {rh.get('downloaded', 0)} | "
+            f"Skipped: {rh.get('skipped', 0)} | Errors: {rh.get('errors', 0)} | "
+            f"{rh.get('elapsed', 0)}s | {rh.get('report_file', '')}{stop_tag}"
+        )
+        for note in rh.get("error_notes") or []:
+            lines.append(f"       Errors: {note}")
+    lines.append("")
+
+    if unresolved_errors:
+        lines.append("-" * 70)
+        lines.append(f"  UNRESOLVED ERRORS / FAILED ORDERS ({len(unresolved_errors)})")
+        lines.append("-" * 70)
+        for i, oid in enumerate(sorted(unresolved_errors), 1):
+            ue = unresolved_errors[oid]
+            v_disp = _format_variants_display(ue.get("variants"), ue.get("items_detail")) or "?"
+            failed_in = ", ".join(ue.get("failed_runs") or [run_label])
+            lines.append(
+                f"  {i:3}. {oid} | {ue.get('name', '?')} | {v_disp} | "
+                f"{ue.get('status', 'error')} | Failed in: {failed_in} | "
+                f"Reason: {ue.get('reason', 'Unknown error')}"
+            )
+        lines.append("")
+
+    if error_log:
+        lines.append("-" * 70)
+        lines.append(f"  ERROR LOG ACROSS ALL RUNS ({len(error_log)} event(s))")
+        lines.append("-" * 70)
+        for i, ev in enumerate(error_log, 1):
+            v_disp = _format_variants_display(ev.get("variants"), None) or "?"
+            lines.append(
+                f"  {i:3}. {ev.get('order_id', '?')} | {ev.get('name', '?')} | {v_disp} | "
+                f"{ev.get('status', 'error')} | {ev.get('run_label', '?')} ({ev.get('timestamp', '?')}) | "
+                f"{ev.get('reason', 'Unknown error')} | Status: {ev.get('resolution', 'STILL UNRESOLVED')}"
+            )
+        lines.append("")
+
+    lines.append("-" * 70)
+    lines.append(f"  ALL PROCESSED ORDERS ({len(processed_orders)})")
+    lines.append("-" * 70)
+    for i, oid in enumerate(sorted(processed_orders), 1):
+        pe = processed_orders[oid]
+        name = pe.get("name", "?") or "?"
+        v_disp = _format_variants_display(pe.get("variants"), pe.get("items_detail")) or "?"
+        st = pe.get("status", "done")
+        rl = pe.get("run_label", run_label)
+        lines.append(f"  {i:3}. {oid} | {name} | {v_disp} | {st} | {rl}")
+    if not processed_orders:
+        lines.append("  (none)")
+    lines.append("")
+
+    new_results = [r for r in results if r.get("status") != "skipped"]
+    if new_results:
+        lines.append("-" * 70)
+        lines.append(f"  THIS RUN - NEWLY PROCESSED ({len(new_results)})")
+        lines.append("-" * 70)
+        for i, r in enumerate(new_results, 1):
+            oid = r.get("order_id", "?")
+            name = r.get("name", "?")
+            v_disp = _format_variants_display(r.get("variants"), r.get("items_detail"))
+            status = r.get("status", "?")
+            reason = r.get("reason")
+            status_col = f"{status} ({reason})" if reason and status in ("error", "partial_error") else status
+            lines.append(f"  {i:3}. {oid} | {name} | {v_disp} | {status_col}")
+        lines.append("")
+
+    combined_entries = list(processed_orders.values()) + list(unresolved_errors.values())
+    multi_v, high_q, combined_dups = _compute_special_attention(combined_entries, dup_warnings=None)
+    lines.extend(_format_special_attention_lines(multi_v, high_q, combined_dups))
+    lines.extend(_format_wa_and_alert_lines(wa_folders, empty_folders, multi_zip_folders))
 
     lines.append("=" * 70)
     lines.append("  END OF REPORT")
     lines.append("=" * 70)
 
-    report_text = "\n".join(lines)
-    report_path.write_text(report_text, encoding="utf-8")
-    log.info("Report written to %s (%d total processed orders)", report_path, len(all_processed))
+    report_path.write_text("\n".join(lines), encoding="utf-8")
+    log.info("Combined report written to %s (%d processed, %d unresolved errors across %d runs)",
+             report_path, len(processed_orders), len(unresolved_errors), len(run_history))
 
 
 def _get_order_detail_note(folder_name: str, results: list[dict]) -> str:
@@ -1306,6 +2373,25 @@ def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
              oi + 1, total_orders, order_id, buyer_name, variants_str,
              order.get("ship_day", "?"), wa_tag)
 
+    # Record buyer + WhatsApp/Customisations mobile into Customer Tracking (non-blocking)
+    try:
+        import customer_tracking as _ct
+        _tracked_mob = (wa_info.get("whatsapp_number") if wa_info else None) or details.get("custom_phone") or "-"
+        _ct.enqueue_single_order(
+            platform="amazon",
+            order_id=order_id,
+            buyer_name=buyer_name,
+            mobile=_tracked_mob,
+            ship_date=details.get("ship_date") or details.get("ship_by_date") or "",
+            purchase_date=details.get("purchase_date") or "",
+            ship_by_date=details.get("ship_by_date") or "",
+            deliver_by_date=details.get("deliver_by_date") or "",
+            full_address=details.get("address") or "",
+            source="amazon_download",
+        )
+    except Exception as _ct_exc:
+        log.debug("Customer tracking hook skipped for %s: %s", order_id, _ct_exc)
+
     # --- Handle WhatsApp orders ---
     wa_info = details.get("whatsapp")
     if wa_info:
@@ -1343,10 +2429,13 @@ def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
         wa_folder.mkdir(parents=True, exist_ok=True)
         out["downloaded"] += 1
         log.info("Created WhatsApp folder: %s", wa_folder_name)
+        wa_variant_label = f"WhatsApp ({wa_qty_label or inc_component})"
         results.append({
             "order_id": order_id,
             "name": buyer_name,
-            "variant": f"WhatsApp ({wa_qty_label or inc_component})",
+            "variant": wa_variant_label,
+            "variants": [wa_variant_label],
+            "items_detail": [{"variant": wa_variant_label, "quantity": 1}],
             "status": "whatsapp_created",
         })
         _emit(q, stage="process", pct=pct,
@@ -1375,6 +2464,8 @@ def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
     # Process each item/variant
     order_downloaded = 0
     order_skipped = 0
+    order_errors = 0
+    failed_items: list[str] = []
 
     for item in items:
         if _is_stopped(task_id):
@@ -1412,7 +2503,9 @@ def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
             out["downloaded"] += 1
             log.info("Successfully downloaded for %s", folder_name)
         else:
+            order_errors += 1
             out["errors"] += 1
+            failed_items.append(f"{variant} ({order_item_id or 'no-item-id'})")
             log.warning("Failed to download for %s", folder_name)
             # Remove empty folder if download failed
             try:
@@ -1423,10 +2516,19 @@ def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
                 pass
 
     out["processed"] += 1
-    status = "done" if order_downloaded > 0 else (
-        "skipped" if order_skipped > 0 else "error"
-    )
-    results.append({
+    reason = ""
+    if order_errors > 0 and order_downloaded > 0:
+        status = "partial_error"
+        reason = f"Partial failure ({order_downloaded}/{len(items)} downloaded; failed: {', '.join(failed_items)})"
+    elif order_downloaded > 0:
+        status = "done"
+    elif order_skipped > 0:
+        status = "skipped"
+    else:
+        status = "error"
+        reason = f"Zip download failed ({', '.join(failed_items) or 'no item downloaded'})"
+
+    result_entry = {
         "order_id": order_id,
         "name": buyer_name,
         "variants": [it.get("variant") for it in items],
@@ -1434,7 +2536,10 @@ def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
         "downloaded": order_downloaded,
         "skipped": order_skipped,
         "status": status,
-    })
+    }
+    if reason:
+        result_entry["reason"] = reason
+    results.append(result_entry)
 
     _emit(q, stage="process", pct=pct,
           detail=f"✓ {buyer_name}-{order_id_4}: "
@@ -1465,13 +2570,37 @@ def _parallel_tab_count(total_orders: int) -> int:
     return max(1, min(total_orders, _MAX_PARALLEL_TABS, max(1, cpu // 2)))
 
 
+def _apply_deferred_save_failures(slots: list[dict | None],
+                                  save_failures: dict[str, list[str]]) -> None:
+    """Update slot results when deferred zip saving failed after order processing."""
+    if not save_failures:
+        return
+    for res in slots:
+        if not res:
+            continue
+        for r in res.get("results", []):
+            oid = r.get("order_id", "")
+            errs = save_failures.get(oid)
+            if not errs:
+                continue
+            fail_cnt = len(errs)
+            prev_dl = int(r.get("downloaded", 0) or 0)
+            new_dl = max(0, prev_dl - fail_cnt)
+            r["downloaded"] = new_dl
+            res["downloaded"] = max(0, int(res.get("downloaded", 0) or 0) - (prev_dl - new_dl))
+            if r.get("status") not in ("error", "partial_error"):
+                res["errors"] = int(res.get("errors", 0) or 0) + fail_cnt
+            r["status"] = "partial_error" if new_dl > 0 else "error"
+            msg = "; ".join(errs)
+            r["reason"] = f"{r['reason']}; {msg}" if r.get("reason") else msg
+
+
 def _process_orders_parallel(context, main_page, orders: list[dict],
                              slots: list, n_tabs: int, base_folder: Path,
                              q: queue.Queue, task_id: str) -> bool:
     """Process `orders` across `n_tabs` tabs (the main page + extra browser
     windows).  Fills slots[oi] with each order's outcome.  Returns False if
-    the user stopped the run.  Unexpected errors on the main tab propagate
-    exactly like the sequential loop."""
+    the user stopped the run."""
     total = len(orders)
     order_q: queue.Queue = queue.Queue()
     for oi, order in enumerate(orders):
@@ -1482,6 +2611,8 @@ def _process_orders_parallel(context, main_page, orders: list[dict],
     started = 0
     started_lock = threading.Lock()
     abort = threading.Event()
+    save_failures: dict[str, list[str]] = {}
+    save_fail_lock = threading.Lock()
 
     try:
         state = context.storage_state()
@@ -1510,15 +2641,40 @@ def _process_orders_parallel(context, main_page, orders: list[dict],
             return _next_job()
         return oi, order, _pct_for_start()
 
+    def _record_save_failures(fails: dict[str, list[str]]) -> None:
+        if not fails:
+            return
+        with save_fail_lock:
+            for oid, msgs in fails.items():
+                save_failures.setdefault(oid, []).extend(msgs)
+
     def _run_main_jobs(page, deferred: list) -> None:
         while not abort.is_set() and not _is_stopped(task_id):
             job = _next_main_job()
             if job is None:
                 return
             oi, order, pct = job
-            res = _process_order(page, order, oi, total, pct, base_folder,
-                                 q, task_id, wait_download=True,
-                                 deferred=deferred)
+            try:
+                res = _process_order(page, order, oi, total, pct, base_folder,
+                                     q, task_id, wait_download=True,
+                                     deferred=deferred)
+            except Exception as exc:
+                oid = order.get("order_id", "?")
+                log.warning("Main tab failed on %s: %s", oid, exc)
+                slots[oi] = {
+                    "stopped": False,
+                    "results": [{
+                        "order_id": oid,
+                        "name": "?",
+                        "variants": [it.get("variant", "?") for it in order.get("items", [])],
+                        "status": "error",
+                        "reason": f"Unexpected error: {exc}",
+                    }],
+                    "downloaded": 0,
+                    "errors": 1,
+                    "processed": 0,
+                }
+                continue
             if res["stopped"]:
                 return
             slots[oi] = res
@@ -1604,7 +2760,7 @@ def _process_orders_parallel(context, main_page, orders: list[dict],
         finally:
             if deferred:
                 log.info("Tab %d: saving %d downloaded zips", idx, len(deferred))
-                _save_deferred_downloads(deferred)
+                _record_save_failures(_save_deferred_downloads(deferred))
             if browser is not None:
                 try:
                     browser.close()
@@ -1631,7 +2787,8 @@ def _process_orders_parallel(context, main_page, orders: list[dict],
         while True:
             _run_main_jobs(main_page, main_deferred)
             if _is_stopped(task_id):
-                return False
+                abort.set()
+                break
             if not any(t.is_alive() for t in threads):
                 # Tabs may have handed orders back just before exiting
                 if order_q.empty() and retry_q.empty():
@@ -1646,11 +2803,11 @@ def _process_orders_parallel(context, main_page, orders: list[dict],
             _emit(q, stage="process", pct=92,
                   detail=f"Saving {len(main_deferred)} downloaded zips...",
                   done=False)
-            _save_deferred_downloads(main_deferred)
+            _record_save_failures(_save_deferred_downloads(main_deferred))
+        for t in threads:
+            t.join()
+        _apply_deferred_save_failures(slots, save_failures)
 
-    # Each tab saves its own zips before its thread ends
-    for t in threads:
-        t.join()
     return not _is_stopped(task_id)
 
 
@@ -1740,7 +2897,13 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
         _emit(q, stage="scan", pct=8,
               detail=f"Scanning orders for ship day: {ship_day}...", done=False)
 
-        orders = _scrape_order_list(page, ship_day, q)
+        scan_meta: dict = {}
+        orders = _scrape_order_list(page, ship_day, q, task_id=task_id, scan_meta=scan_meta)
+        pages_scanned = scan_meta.get("pages_scanned", 1)
+
+        if _is_stopped(task_id):
+            _emit(q, stage="stopped", pct=0, detail="Stopped by user.", done=True)
+            return
 
         if not orders:
             _emit(q, stage="done", pct=100, done=True,
@@ -1750,18 +2913,20 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
             return
 
         _emit(q, stage="scan", pct=12,
-              detail=f"Found {len(orders)} orders for {ship_day}. Processing...",
+              detail=f"Found {len(orders)} orders for {ship_day} across {pages_scanned} page(s). Processing...",
               done=False)
 
-        # ── Early skip: check which orders already exist in the REPORT ──
+        # ── Early skip: check which orders already succeeded in the REPORT ──
         # We track processed orders via the report file, not folder names,
         # because user may move/merge folders after downloading.
+        # Unresolved errors from earlier runs are NOT skipped so they retry!
         new_orders = []
         early_skipped = []
 
-        # Parse previously processed order IDs from the report
-        previously_processed = _parse_report_order_ids(base_folder)
-        log.info("Report contains %d previously processed order IDs", len(previously_processed))
+        report_state = _load_report_state(base_folder)
+        previously_processed = set(report_state["processed_orders"].keys())
+        log.info("Report contains %d previously processed order IDs (%d unresolved errors to retry)",
+                 len(previously_processed), len(report_state["unresolved_errors"]))
 
         # Group orders by last-4 digits to detect duplicates (for report)
         duplicate_id4 = {}
@@ -1777,7 +2942,7 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
                 log.warning("  ⚠ DUPLICATE LAST-4 '%s': %s", oid4,
                             [o["order_id"] for o in oid_list])
 
-        # For each order, decide: skip (in report) or process (new)
+        # For each order, decide: skip (in report) or process (new / retry error)
         for order in orders:
             full_order_id = order["order_id"]
             if full_order_id in previously_processed:
@@ -1801,12 +2966,16 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
         errors = 0
         results: list[dict] = []
 
-        # Add early-skipped to results
+        # Add early-skipped to results (preserving buyer name & variants from report)
         for o in early_skipped:
+            prev_info = report_state["processed_orders"].get(o["order_id"], {})
+            prev_variants = prev_info.get("variants") or [it.get("variant", "?") for it in o.get("items", [])]
+            prev_items = prev_info.get("items_detail") or [{"variant": v, "quantity": 1} for v in prev_variants]
             results.append({
                 "order_id": o["order_id"],
-                "name": "?",
-                "variants": [it.get("variant", "?") for it in o.get("items", [])],
+                "name": prev_info.get("name") or "?",
+                "variants": prev_variants,
+                "items_detail": prev_items,
                 "status": "skipped",
                 "reason": "Already in report",
             })
@@ -1816,22 +2985,39 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
         # finished first.
         slots: list[dict | None] = [None] * total_orders
         n_tabs = _parallel_tab_count(total_orders)
+        stopped_mid_run = False
 
         if n_tabs <= 1:
             for oi, order in enumerate(new_orders):
                 if _is_stopped(task_id):
-                    _emit(q, stage="stopped", pct=0, detail="Stopped by user.", done=True)
-                    return
+                    stopped_mid_run = True
+                    break
 
                 pct = 12 + int((oi / total_orders) * 80)
-                # Download the zip (wait synchronously for the last order)
-                res = _process_order(page, order, oi, total_orders, pct,
-                                     base_folder, q, task_id,
-                                     wait_download=(oi == total_orders - 1))
+                try:
+                    # Download the zip (wait synchronously for the last order)
+                    res = _process_order(page, order, oi, total_orders, pct,
+                                         base_folder, q, task_id,
+                                         wait_download=(oi == total_orders - 1))
+                except Exception as ord_exc:
+                    oid = order.get("order_id", "?")
+                    log.warning("Order %s raised unexpected error: %s", oid, ord_exc)
+                    res = {
+                        "stopped": False,
+                        "results": [{
+                            "order_id": oid,
+                            "name": "?",
+                            "variants": [it.get("variant", "?") for it in order.get("items", [])],
+                            "status": "error",
+                            "reason": f"Unexpected error: {ord_exc}",
+                        }],
+                        "downloaded": 0,
+                        "errors": 1,
+                        "processed": 0,
+                    }
                 if res["stopped"]:
-                    _emit(q, stage="stopped", pct=0,
-                          detail="Stopped by user.", done=True)
-                    return
+                    stopped_mid_run = True
+                    break
                 slots[oi] = res
         else:
             _emit(q, stage="process", pct=14,
@@ -1839,8 +3025,7 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
                   done=False)
             if not _process_orders_parallel(context, page, new_orders, slots,
                                             n_tabs, base_folder, q, task_id):
-                _emit(q, stage="stopped", pct=0, detail="Stopped by user.", done=True)
-                return
+                stopped_mid_run = True
 
         for res in slots:
             if res is None:
@@ -1850,11 +3035,27 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
             errors += res["errors"]
             processed += res["processed"]
 
-        # ── Stage: Done ───────────────────────────────────────────────────
         elapsed = round(time.perf_counter() - t0, 1)
 
+        if stopped_mid_run:
+            # Preserve any downloaded orders or errors encountered before stop
+            if any(s is not None for s in slots):
+                try:
+                    _generate_report(
+                        base_folder, results, ship_day,
+                        total_orders + len(early_skipped), downloaded, skipped, errors, elapsed,
+                        dup_warnings=dup_warnings, pages_scanned=pages_scanned,
+                        stopped=True, prior_state=report_state,
+                    )
+                except Exception as re_err:
+                    log.warning("Failed to generate partial report on stop: %s", re_err)
+            _emit(q, stage="stopped", pct=0, detail="Stopped by user.", done=True)
+            return
+
+        # ── Stage: Done ───────────────────────────────────────────────────
         log_activity("amazon_download", "process_orders", json.dumps({
             "ship_day": ship_day,
+            "pages_scanned": pages_scanned,
             "total_orders": total_orders,
             "processed": processed,
             "downloaded": downloaded,
@@ -1863,12 +3064,13 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
             "elapsed": elapsed,
         }))
 
-        # Generate report
+        # Generate per-run and combined reports
         try:
             _generate_report(
                 base_folder, results, ship_day,
                 total_orders + len(early_skipped), downloaded, skipped, errors, elapsed,
-                dup_warnings=dup_warnings
+                dup_warnings=dup_warnings, pages_scanned=pages_scanned,
+                stopped=False, prior_state=report_state,
             )
         except Exception as re_err:
             log.warning("Failed to generate report: %s", re_err)
@@ -1935,6 +3137,13 @@ def ad_list_ship_folders():
 def ad_browser_status():
     """Check if the browser is running and logged in."""
     with _browser_lock:
+        lt = _launch_thread
+        if lt is not None and lt.is_alive():
+            return jsonify({
+                "status": "running",
+                "logged_in": bool(_launch_state.get("logged_in")),
+                "url": _launch_state.get("url", ""),
+            })
         if _browser_context is None:
             return jsonify({"status": "not_running", "logged_in": False})
         try:
@@ -1954,42 +3163,129 @@ def ad_browser_status():
 
 @amazon_bp.route("/amazon-download/launch-browser", methods=["POST"])
 def ad_launch_browser():
-    """Launch the browser for manual login."""
+    """Launch the browser on a dedicated owner thread so close-browser / download
+    can shut it down cleanly without Playwright greenlet cross-thread errors."""
+    global _playwright_instance, _browser_instance, _browser_context
+    global _launch_thread, _launch_close_event
+
     try:
         # Close any existing browser first
         _close_browser()
 
-        from playwright.sync_api import sync_playwright
+        ready_event = threading.Event()
+        close_event = threading.Event()
+        launch_result: dict = {"ok": False, "logged_in": False, "url": "", "error": ""}
 
-        _ensure_browser_dir()
-        pw = sync_playwright().start()
-        context = pw.chromium.launch_persistent_context(
-            user_data_dir=str(BROWSER_DATA_DIR),
-            headless=False,
-            viewport={"width": 1400, "height": 900},
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-first-run",
-                "--no-default-browser-check",
-            ],
-            ignore_default_args=["--enable-automation"],
-            channel="chromium",
-        )
-        pages = context.pages
-        page = pages[0] if pages else context.new_page()
+        def _owner_worker():
+            global _playwright_instance, _browser_instance, _browser_context
+            global _launch_thread, _launch_close_event
+            pw = None
+            context = None
+            try:
+                from playwright.sync_api import sync_playwright
 
-        # Navigate to Seller Central
-        try:
-            page.goto(SELLER_CENTRAL_URL, wait_until="domcontentloaded", timeout=20000)
-        except Exception:
-            pass
-        # Store references so we can close later
-        global _playwright_instance, _browser_instance, _browser_context
+                _ensure_browser_dir()
+                pw = sync_playwright().start()
+                context = pw.chromium.launch_persistent_context(
+                    user_data_dir=str(BROWSER_DATA_DIR),
+                    headless=False,
+                    viewport={"width": 1400, "height": 900},
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                    ],
+                    ignore_default_args=["--enable-automation"],
+                    channel="chromium",
+                )
+                pages = context.pages
+                page = pages[0] if pages else context.new_page()
+
+                try:
+                    page.goto(SELLER_CENTRAL_URL, wait_until="domcontentloaded", timeout=20000)
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=4000)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+                logged_in = _is_logged_in(page)
+                cur_url = ""
+                try:
+                    cur_url = page.url or ""
+                except Exception:
+                    pass
+
+                with _browser_lock:
+                    _playwright_instance = pw
+                    _browser_instance = None
+                    _browser_context = context
+                    _launch_state.update({"running": True, "logged_in": logged_in, "url": cur_url})
+
+                launch_result["ok"] = True
+                launch_result["logged_in"] = logged_in
+                launch_result["url"] = cur_url
+                ready_event.set()
+
+                # Stay on this thread pumping events until close-browser or user closes window
+                tick = 0
+                while not close_event.is_set():
+                    try:
+                        if not context.pages:
+                            break
+                        active_p = context.pages[0]
+                        active_p.wait_for_timeout(250)
+                        tick += 1
+                        cur_u = active_p.url or ""
+                        _launch_state["url"] = cur_u
+                        if tick % 8 == 0:
+                            _launch_state["logged_in"] = _is_logged_in(active_p)
+                    except Exception:
+                        break
+            except Exception as exc:
+                launch_result["error"] = str(exc)
+                ready_event.set()
+            finally:
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                if pw is not None:
+                    try:
+                        pw.stop()
+                    except Exception:
+                        pass
+                with _browser_lock:
+                    if _browser_context is context:
+                        _browser_context = None
+                    if _playwright_instance is pw:
+                        _playwright_instance = None
+                        _browser_instance = None
+                    if _launch_close_event is close_event:
+                        _launch_thread = None
+                        _launch_close_event = None
+                    _launch_state.update({"running": False, "logged_in": False, "url": ""})
+
+        t = threading.Thread(target=_owner_worker, daemon=True, name="amazon-launch-owner")
         with _browser_lock:
-            _playwright_instance = pw
-            _browser_instance = None
-            _browser_context = context
-        return jsonify({"status": "ok", "message": "Browser launched. Please log in if needed."})
+            _launch_thread = t
+            _launch_close_event = close_event
+        t.start()
+
+        if not ready_event.wait(timeout=35.0):
+            close_event.set()
+            return jsonify({"error": "Timed out launching browser."}), 500
+        if not launch_result["ok"]:
+            return jsonify({"error": f"Failed to launch browser: {launch_result['error']}"}), 500
+
+        return jsonify({
+            "status": "ok",
+            "message": "Browser launched. Please log in if needed.",
+            "logged_in": launch_result["logged_in"],
+            "url": launch_result["url"],
+        })
     except Exception as e:
         return jsonify({"error": f"Failed to launch browser: {e}"}), 500
 

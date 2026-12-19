@@ -86,7 +86,8 @@ def label_quadrants(page) -> list:
 
 
 def detect_quadrant(page, page_num: int, quad_name: str, clip,
-                    oid_to_serial: dict, ocr_engine, np_mod, log) -> str | None:
+                    oid_to_serial: dict, ocr_engine, np_mod, log,
+                    extra_out: dict | None = None) -> str | None:
     """Find the 4-digit order ID of one label quadrant (text, then OCR)."""
     oid4 = None
     clip_h = clip.y1 - clip.y0
@@ -94,6 +95,8 @@ def detect_quadrant(page, page_num: int, quad_name: str, clip,
     # ── Strategy A: text extraction ─────────────────────────────
     text = page.get_text("text", clip=clip).strip()
     if text:
+        if extra_out is not None:
+            extra_out["text"] = text
         oid4 = find_oid4(text, oid_to_serial)
         if oid4:
             log.info("P%d %s: TEXT match → %s", page_num+1, quad_name, oid4)
@@ -101,20 +104,25 @@ def detect_quadrant(page, page_num: int, quad_name: str, clip,
             log.info("P%d %s: text found but no ID. Preview: %.100s",
                      page_num+1, quad_name, text.replace('\n', ' '))
 
-    # ── Strategy B: OCR on the Order Id region (middle band) ──
+    # ── Strategy B: OCR on the Order Id region (or Ship To..ShipDate band) ──
     if not oid4 and ocr_engine is not None:
         try:
-            # Focus OCR on the middle section where "Order Id" line is
-            # (roughly 30%-55% from top of each label quadrant)
+            # Expand crop upward when extra_out is provided so Customer Tracking captures
+            # Ship To, Name, City/Pincode/State, Order Id, and Ship Date in the same OCR pass.
+            top_frac = 0.06 if extra_out is not None else 0.30
+            bot_frac = 0.65 if extra_out is not None else 0.55
             ocr_clip = fitz.Rect(
-                clip.x0, clip.y0 + clip_h * 0.30,
-                clip.x1, clip.y0 + clip_h * 0.55,
+                clip.x0, clip.y0 + clip_h * top_frac,
+                clip.x1, clip.y0 + clip_h * bot_frac,
             )
-            pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), clip=ocr_clip)
-            img = PILImage.open(io.BytesIO(pix.tobytes("png")))
-            result, _ = ocr_engine(np_mod.array(img))
+            scale = 2.2 if extra_out is not None else 3.0
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=ocr_clip, alpha=False)
+            arr = np_mod.frombuffer(pix.samples, dtype=np_mod.uint8).reshape(pix.height, pix.width, pix.n)
+            result, _ = ocr_engine(arr)
             if result:
-                ocr_text = " ".join(line[1] for line in result)
+                ocr_text = "\n".join(line[1] for line in result)
+                if extra_out is not None and ocr_text:
+                    extra_out["text"] = ocr_text
                 oid4 = find_oid4(ocr_text, oid_to_serial)
                 if oid4:
                     log.info("P%d %s: OCR-region match → %s (text: %.80s)",
@@ -125,11 +133,13 @@ def detect_quadrant(page, page_num: int, quad_name: str, clip,
     # ── Strategy C: OCR on full label quadrant (fallback) ────
     if not oid4 and ocr_engine is not None:
         try:
-            pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), clip=clip)
-            img = PILImage.open(io.BytesIO(pix.tobytes("png")))
-            result, _ = ocr_engine(np_mod.array(img))
+            pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), clip=clip, alpha=False)
+            arr = np_mod.frombuffer(pix.samples, dtype=np_mod.uint8).reshape(pix.height, pix.width, pix.n)
+            result, _ = ocr_engine(arr)
             if result:
-                ocr_text = " ".join(line[1] for line in result)
+                ocr_text = "\n".join(line[1] for line in result)
+                if extra_out is not None and ocr_text and not extra_out.get("text"):
+                    extra_out["text"] = ocr_text
                 oid4 = find_oid4(ocr_text, oid_to_serial)
                 if oid4:
                     log.info("P%d %s: OCR-full match → %s",
@@ -188,17 +198,22 @@ class LogRecorder:
 
 
 def scan_page(doc, page_num: int, oid_to_serial: dict,
-              ocr_engine, np_mod) -> list:
+              ocr_engine, np_mod, capture_text: bool = False) -> list:
     """Detect every quadrant of one page, stamping matches as it goes (so
     later quadrants see exactly the same page as the sequential scan).
-    Returns [[oid4, log_records], ...] in quadrant order."""
+    Returns [[oid4, log_records], ...] (or +[text] if capture_text) in quadrant order."""
     page = doc[page_num]
     out = []
     for quad_name, clip in label_quadrants(page):
         rec = LogRecorder()
+        extra = {} if capture_text else None
         oid4 = detect_quadrant(page, page_num, quad_name, clip,
-                               oid_to_serial, ocr_engine, np_mod, rec)
-        out.append([oid4, rec.records])
+                               oid_to_serial, ocr_engine, np_mod, rec,
+                               extra_out=extra)
+        if capture_text:
+            out.append([oid4, rec.records, (extra or {}).get("text", "")])
+        else:
+            out.append([oid4, rec.records])
         if oid4 and oid4 in oid_to_serial:
             stamp_quadrant(page, clip, f"{oid_to_serial[oid4]}.")
     return out
@@ -213,6 +228,7 @@ def _worker_main() -> None:
     """First line: {"pdf", "oid_to_serial", "threads"}; then one {"page": n}
     per line.  Replies with one result line per input line."""
     init = json.loads(sys.stdin.readline())
+    capture_text = bool(init.get("capture_text"))
     try:
         oid_to_serial = init["oid_to_serial"]
         doc = fitz.open(init["pdf"])
@@ -228,7 +244,8 @@ def _worker_main() -> None:
             continue
         page_num = json.loads(line)["page"]
         try:
-            quads = scan_page(doc, page_num, oid_to_serial, ocr_engine, np_mod)
+            quads = scan_page(doc, page_num, oid_to_serial, ocr_engine, np_mod,
+                              capture_text=capture_text)
             _reply({"page": page_num, "ok": True, "quads": quads})
         except Exception as exc:
             _reply({"page": page_num, "ok": False, "error": str(exc)})

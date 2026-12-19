@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -27,8 +28,11 @@ TICKET_PAGE_URL = ("https://seller.flipkart.com/index.html"
 EMPTY_ORDER_FILENAME = "flipkart_EmptyOrder.txt"
 RAISED_FILENAME = "ticketRaised.txt"
 
-TICKET_DESCRIPTION = ("Not Received Images From the Customer to customize this "
-                      "Order...Please cancel this order As soon as Possible")
+TICKET_BATCH_SIZE = 5
+TICKET_DESCRIPTION_SUFFIX = (
+    "didn't receive any customisation information from customer ..please cancel these above orders immediately "
+    "without any delay ..we cant process the order without customization informations"
+)
 
 LOGIN_TIMEOUT_SEC = 300
 DELAY_BETWEEN_TICKETS_SEC = 2
@@ -289,7 +293,9 @@ def _fill_field(scope, label: str, tags: tuple[str, ...], value: str,
     else:
         field.fill(value)
     _blur(field)
-    return _field_value(field) == value.strip()
+    actual = re.sub(r"\s+", " ", _field_value(field)).strip()
+    expected = re.sub(r"\s+", " ", value).strip()
+    return actual == expected
 
 
 def _click_blank(form):
@@ -341,8 +347,18 @@ def _close_form(page):
         pass
 
 
-def _raise_one(page, order_id: str) -> tuple[bool, str, str]:
-    """Raise one ticket. Returns (ok, ticket_id, error)."""
+def _build_batch_payload(batch: list[str]) -> tuple[str, str]:
+    """Return (order_id_field_value, description_field_value) for up to 5 orders."""
+    order_ids_str = ", ".join(batch)
+    desc_str = f"{order_ids_str}\n{TICKET_DESCRIPTION_SUFFIX}"
+    return order_ids_str, desc_str
+
+
+def _raise_one(page, order_ids: list[str] | str) -> tuple[bool, str, str]:
+    """Raise one ticket for a batch of up to 5 order IDs. Returns (ok, ticket_id, error)."""
+    batch = [order_ids] if isinstance(order_ids, str) else list(order_ids)
+    order_ids_str, desc_str = _build_batch_payload(batch)
+
     btn = _raise_ticket_btn(page)
     try:
         btn.wait_for(state="visible", timeout=8000)
@@ -364,19 +380,20 @@ def _raise_one(page, order_id: str) -> tuple[bool, str, str]:
     form = _ticket_form(page)
 
     desc_tags = ("textarea", "*[@contenteditable='true']")
-    if not _fill_field(form, "Description", desc_tags, TICKET_DESCRIPTION):
+    oid_tags = ("input", "textarea")
+    if not _fill_field(form, "Description", desc_tags, desc_str):
         _close_form(page)
         return False, "", "Could not fill the Description field"
-    if not _fill_field(form, "Order ID", ("input",), order_id):
+    if not _fill_field(form, "Order ID", oid_tags, order_ids_str):
         _close_form(page)
         return False, "", "Could not fill the Order ID field"
 
     # Proceed stays disabled until the form is validated by clicking blank space
     if not _wait_enabled(form, proceed, 8):
-        # Some validators only react to real keystrokes â€“ type both fields again
-        _fill_field(form, "Description", desc_tags, TICKET_DESCRIPTION,
+        # Some validators only react to real keystrokes – type both fields again
+        _fill_field(form, "Description", desc_tags, desc_str,
                     type_keys=True)
-        _fill_field(form, "Order ID", ("input",), order_id, type_keys=True)
+        _fill_field(form, "Order ID", oid_tags, order_ids_str, type_keys=True)
         if not _wait_enabled(form, proceed, 12):
             err = _visible_error_text(page) or "Proceed button stayed disabled"
             _close_form(page)
@@ -447,14 +464,17 @@ def _run_tickets(browser: PersistentBrowser, ship: Path, task_id: str):
         return
 
     raised = failed = 0
-    total = len(pending)
-    for i, order_id in enumerate(pending):
+    tickets_raised = tickets_failed = 0
+    batches = [pending[i:i + TICKET_BATCH_SIZE] for i in range(0, len(pending), TICKET_BATCH_SIZE)]
+    total_tickets = len(batches)
+    for bi, batch in enumerate(batches):
         if _is_stopped(task_id):
             break
-        _emit(q, stage="raise", pct=5 + int(i / total * 93), done=False,
-              detail=f"Raising ticket {i + 1}/{total}: {order_id}")
+        batch_label = ", ".join(batch)
+        _emit(q, stage="raise", pct=5 + int(bi / total_tickets * 93), done=False,
+              detail=f"Raising ticket {bi + 1}/{total_tickets} ({len(batch)} orders): {batch_label}")
         try:
-            ok, ticket_id, err = _raise_one(page, order_id)
+            ok, ticket_id, err = _raise_one(page, batch)
         except Exception as exc:
             ok, ticket_id, err = False, "", str(exc).splitlines()[0][:200]
             try:
@@ -463,25 +483,46 @@ def _run_tickets(browser: PersistentBrowser, ship: Path, task_id: str):
                 pass
 
         if ok:
-            raised += 1
-            _append_raised(ship, order_id, ticket_id)
-            entry = {"order_id": order_id, "status": "raised",
-                     "ticket_id": ticket_id}
+            tickets_raised += 1
+            raised += len(batch)
+            for oid in batch:
+                _append_raised(ship, oid, ticket_id)
+                results.append({"order_id": oid, "status": "raised", "ticket_id": ticket_id})
+            ui_entry = {
+                "order_id": batch_label,
+                "count": len(batch),
+                "ticket_num": bi + 1,
+                "ticket_total": total_tickets,
+                "status": "raised",
+                "ticket_id": ticket_id,
+            }
         else:
-            failed += 1
-            entry = {"order_id": order_id, "status": "failed", "reason": err}
-        log.info("%s → %s", order_id, entry)
-        results.append(entry)
-        _emit(q, stage="raise", pct=5 + int((i + 1) / total * 93), done=False,
-              detail=f"{order_id}: {entry['status']}", order=entry)
+            tickets_failed += 1
+            failed += len(batch)
+            for oid in batch:
+                results.append({"order_id": oid, "status": "failed", "reason": err})
+            ui_entry = {
+                "order_id": batch_label,
+                "count": len(batch),
+                "ticket_num": bi + 1,
+                "ticket_total": total_tickets,
+                "status": "failed",
+                "reason": err,
+            }
+        log.info("Ticket %d/%d (%d orders: %s) → %s", bi + 1, total_tickets, len(batch), batch_label, ui_entry)
+        _emit(q, stage="raise", pct=5 + int((bi + 1) / total_tickets * 93), done=False,
+              detail=f"Ticket {bi + 1}/{total_tickets}: {ui_entry['status']}", order=ui_entry)
         time.sleep(DELAY_BETWEEN_TICKETS_SEC)
 
     elapsed = round(time.perf_counter() - t0, 1)
     log_activity("flipkart_ticket", "raise_tickets", json.dumps({
         "ship_folder": str(ship), "raised": raised, "failed": failed,
+        "tickets_raised": tickets_raised, "tickets_failed": tickets_failed,
         "skipped": skipped, "elapsed": elapsed,
     }))
     result = {"total": len(order_ids), "raised": raised, "failed": failed,
+              "tickets_raised": tickets_raised, "tickets_failed": tickets_failed,
+              "ticket_batches": total_tickets,
               "skipped": skipped, "elapsed": elapsed, "orders": results,
               "file": str(ship / RAISED_FILENAME)}
     if _is_stopped(task_id):
@@ -554,9 +595,13 @@ def ft_start():
     _jobs.put((ship, task_id))
 
     already = _read_raised_ids(ship)
+    pending_count = sum(1 for o in order_ids if o not in already)
+    ticket_count = math.ceil(pending_count / TICKET_BATCH_SIZE) if pending_count else 0
     return jsonify({"task_id": task_id, "ship_folder": str(ship),
                     "order_count": len(order_ids),
-                    "pending": sum(1 for o in order_ids if o not in already)})
+                    "pending": pending_count,
+                    "ticket_count": ticket_count,
+                    "batch_size": TICKET_BATCH_SIZE})
 
 
 @flipkart_ticket_bp.route("/flipkart-ticket/progress/<task_id>")
