@@ -939,13 +939,16 @@ _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".heic", ".heif
 _OCR_KEYWORDS = re.compile(r"(Note\s*:|PIXLUV|contact|\bOrder\b|#\s*OD)", re.IGNORECASE)
 
 _ocr_engine = None
+_ocr_lock = threading.Lock()
 _OCR_SKIP_SIZE = 60 * 1024  # skip files > 100KB (real photos, not promo cards)
 
 def _get_ocr():
     global _ocr_engine
     if _ocr_engine is None:
-        from rapidocr_onnxruntime import RapidOCR
-        _ocr_engine = RapidOCR()
+        with _ocr_lock:
+            if _ocr_engine is None:
+                from rapidocr_onnxruntime import RapidOCR
+                _ocr_engine = RapidOCR()
     return _ocr_engine
 
 def _has_ocr_keyword(image_path: str) -> bool:
@@ -1063,18 +1066,22 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
             return
 
         total = len(order_dirs)
-        scanned_orders: list[tuple[Path, list[Path], list[Path]]] = []
-        zip_order_total = 0
-        for order_dir in order_dirs:
+
+        def _scan_single_order(order_dir: Path) -> tuple[Path, list[Path], list[Path]]:
             all_files = [f for f in order_dir.iterdir() if f.is_file()]
             zip_files = sorted(
                 [f for f in all_files if f.suffix.lower() == ".zip"],
                 key=lambda p: p.name.lower(),
             )
             image_files = [f for f in all_files if _is_image_file(f)]
-            if zip_files:
-                zip_order_total += 1
-            scanned_orders.append((order_dir, zip_files, image_files))
+            return order_dir, zip_files, image_files
+
+        scan_workers = min(max((os.cpu_count() or 4) * 2, 8), 16, max(total, 1))
+        with ThreadPoolExecutor(max_workers=scan_workers, thread_name_prefix="ext-scan") as scan_pool:
+            scanned_orders: list[tuple[Path, list[Path], list[Path]]] = list(
+                scan_pool.map(_scan_single_order, order_dirs)
+            )
+        zip_order_total = sum(1 for _, zfs, _ in scanned_orders if zfs)
 
         skipped_existing_total = total - zip_order_total
         _emit(q, stage="scan", pct=5,
@@ -1084,34 +1091,17 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
               ),
               done=False)
 
-        # --- Stage: extract & cleanup (only zip-containing folders) ---------
-        results: list[dict] = []
-        zip_processed_idx = 0
+        # --- Stage: extract & cleanup (only zip-containing folders, parallel) ---
+        results: list[dict | None] = [None] * total
 
-        for order_dir, zip_files, image_files in scanned_orders:
+        def _process_zip_order(
+            ri: int,
+            order_dir: Path,
+            zip_files: list[Path],
+            image_files: list[Path],
+        ) -> tuple[int, dict, list[Path]]:
             folder_name = order_dir.name
             order_id = _extract_order_id(folder_name) or ""
-
-            # Already extracted / no zips -> retain existing images and skip extraction & OCR
-            if not zip_files:
-                results.append({
-                    "folder": folder_name,
-                    "order_id": order_id,
-                    "extracted_zip": False,
-                    "deleted": [],
-                    "images_before_ocr": len(image_files),
-                    "ocr_removed": [],
-                    "final_count": len(image_files),
-                })
-                continue
-
-            pct = 5 + int((zip_processed_idx / max(zip_order_total, 1)) * 60)
-            _emit(q, stage="extract", pct=pct,
-                  detail=f"Extracting: {folder_name}",
-                  done=False, order_name=folder_name,
-                  order_index=zip_processed_idx, order_total=zip_order_total)
-            zip_processed_idx += 1
-
             extracted_zip = False
             deleted_files: list[str] = []
 
@@ -1189,9 +1179,12 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                         pass
 
             # Count images after cleanup
-            final_images = [f for f in order_dir.iterdir() if f.is_file() and _is_image_file(f)]
+            final_images = sorted(
+                [f for f in order_dir.iterdir() if f.is_file() and _is_image_file(f)],
+                key=lambda x: x.name.lower(),
+            )
 
-            results.append({
+            res = {
                 "folder": folder_name,
                 "order_id": order_id,
                 "extracted_zip": extracted_zip,
@@ -1199,41 +1192,65 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                 "images_before_ocr": len(final_images),
                 "ocr_removed": [],
                 "final_count": len(final_images),
-            })
+            }
+            return ri, res, (final_images if extracted_zip else [])
 
-        # --- Stage: OCR check (only newly zip-extracted folders) --------------
-        all_ocr_tasks: list[tuple[int, Path]] = []  # (result_index, file_path)
-        for ri, res in enumerate(results):
-            if not res.get("extracted_zip"):
-                continue
-            order_dir = ship_folder / res["folder"]
-            for f in sorted(order_dir.iterdir(), key=lambda x: x.name.lower()):
-                if f.is_file() and _is_image_file(f):
-                    all_ocr_tasks.append((ri, f))
-
-        total_ocr = len(all_ocr_tasks)
-        if total_ocr > 0:
-            _emit(q, stage="ocr", pct=65,
-                  detail=f"Running OCR check on {total_ocr} newly extracted image(s)...",
-                  done=False)
-
-            # Pre-init OCR engine before threads start
-            _get_ocr()
-
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-
-            ocr_done_count = 0
-            ocr_to_remove: dict[int, list[Path]] = {}  # result_index -> files to delete
-
-            num_workers = min(os.cpu_count() or 4, 8)
-
-            with ThreadPoolExecutor(max_workers=num_workers) as pool:
-                future_map = {
-                    pool.submit(_has_ocr_keyword, str(fp)): (ri, fp)
-                    for ri, fp in all_ocr_tasks
+        zip_items: list[tuple[int, Path, list[Path], list[Path]]] = []
+        for ri, (order_dir, zip_files, image_files) in enumerate(scanned_orders):
+            if not zip_files:
+                # Already extracted / no zips -> retain existing images and skip extraction & OCR
+                results[ri] = {
+                    "folder": order_dir.name,
+                    "order_id": _extract_order_id(order_dir.name) or "",
+                    "extracted_zip": False,
+                    "deleted": [],
+                    "images_before_ocr": len(image_files),
+                    "ocr_removed": [],
+                    "final_count": len(image_files),
                 }
-                for future in as_completed(future_map):
-                    ri, fp = future_map[future]
+            else:
+                zip_items.append((ri, order_dir, zip_files, image_files))
+
+        ocr_workers = min(os.cpu_count() or 4, 8)
+        extract_workers = min(max(os.cpu_count() or 4, 6), 12, max(len(zip_items), 1))
+        ocr_future_map = {}
+        ocr_warmed = False
+
+        with ThreadPoolExecutor(max_workers=ocr_workers, thread_name_prefix="ext-ocr") as ocr_pool:
+            if zip_items:
+                with ThreadPoolExecutor(max_workers=extract_workers, thread_name_prefix="ext-zip") as ext_pool:
+                    ext_futures = {
+                        ext_pool.submit(_process_zip_order, ri, od, zfs, imgs): od.name
+                        for ri, od, zfs, imgs in zip_items
+                    }
+                    zip_done_idx = 0
+                    for fut in as_completed(ext_futures):
+                        ri, res, ocr_files = fut.result()
+                        results[ri] = res
+                        zip_done_idx += 1
+                        pct = 5 + int((zip_done_idx / max(zip_order_total, 1)) * 60)
+                        _emit(q, stage="extract", pct=pct,
+                              detail=f"Extracted ({zip_done_idx}/{zip_order_total}): {res['folder']}",
+                              done=False, order_name=res["folder"],
+                              order_index=zip_done_idx - 1, order_total=zip_order_total)
+                        if ocr_files and not ocr_warmed:
+                            ocr_warmed = True
+                            ocr_pool.submit(_get_ocr)
+                        for fp in ocr_files:
+                            ocr_future_map[ocr_pool.submit(_has_ocr_keyword, str(fp))] = (ri, fp)
+
+            # --- Stage: OCR check (overlapped with extraction, wait for completion) ---
+            total_ocr = len(ocr_future_map)
+            if total_ocr > 0:
+                _emit(q, stage="ocr", pct=65,
+                      detail=f"Running OCR check on {total_ocr} newly extracted image(s)...",
+                      done=False)
+
+                ocr_done_count = 0
+                ocr_to_remove: dict[int, list[Path]] = {}  # result_index -> files to delete
+
+                for future in as_completed(ocr_future_map):
+                    ri, fp = ocr_future_map[future]
                     ocr_done_count += 1
                     try:
                         if future.result():
@@ -1248,30 +1265,30 @@ def _run_extract_images(ship_folder_path: str, task_id: str):
                               detail=f"OCR checked {ocr_done_count}/{total_ocr} images",
                               done=False)
 
-            # Delete flagged images and update results
-            for ri, files in ocr_to_remove.items():
-                removed_names = []
-                for fp in files:
-                    try:
-                        fp.unlink()
-                        removed_names.append(fp.name)
-                        _log.info("OCR removed: %s", fp)
-                    except OSError:
-                        pass
-                results[ri]["ocr_removed"] = removed_names
+                # Delete flagged images and update results
+                for ri, files in ocr_to_remove.items():
+                    removed_names = []
+                    for fp in files:
+                        try:
+                            fp.unlink()
+                            removed_names.append(fp.name)
+                            _log.info("OCR removed: %s", fp)
+                        except OSError:
+                            pass
+                    results[ri]["ocr_removed"] = removed_names
 
-            # Recount final images for newly extracted orders
-            for res in results:
-                if not res.get("extracted_zip"):
-                    continue
-                order_dir = ship_folder / res["folder"]
-                final_count = sum(1 for f in order_dir.iterdir()
-                                  if f.is_file() and _is_image_file(f))
-                res["final_count"] = final_count
-        else:
-            _emit(q, stage="ocr", pct=95,
-                  detail="Skipped OCR (no newly zip-extracted folders).",
-                  done=False)
+                # Recount final images for newly extracted orders
+                for res in results:
+                    if not res or not res.get("extracted_zip"):
+                        continue
+                    order_dir = ship_folder / res["folder"]
+                    final_count = sum(1 for f in order_dir.iterdir()
+                                      if f.is_file() and _is_image_file(f))
+                    res["final_count"] = final_count
+            else:
+                _emit(q, stage="ocr", pct=95,
+                      detail="Skipped OCR (no newly zip-extracted folders).",
+                      done=False)
 
         # --- Stage: report --------------------------------------------------
         _emit(q, stage="report", pct=96,
