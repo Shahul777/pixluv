@@ -1,1 +1,9 @@
-.venv
+.*
+!.gitignore
+
+__pycache__/
+*.db
+*.db-wal
+*.db-shm
+debug.log
+whatsapp_debug/

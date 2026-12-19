@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "WhatsApp Order Media Placer",
+  "short_name": "Order Media Placer",
+  "version": "1.0.0",
+  "description": "Downloads images and documents from archived WhatsApp Web chats and places them into the matching",
+  "minimum_chrome_version": "111",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://web.whatsapp.com/*"],
+      "js": ["src/page-guard.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://web.whatsapp.com/*"],
+      "js": [
+        "lib/wppconnect-wa.js",
+        "src/wa-api.js",
+        "src/order-folders.js",
+        "src/ui-kit.js",
+        "src/content.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    }
+  ]
+}
