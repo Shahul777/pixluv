@@ -2186,6 +2186,10 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
       <div>
         <button id="amzBrowserBtn" class="btn btn-outline" style="padding:10px 18px;">&#127760; Launch Browser</button>
       </div>
+      <div class="form-group" style="max-width:96px;">
+        <label for="amzWindows">Windows</label>
+        <input type="number" class="form-input" id="amzWindows" value="6" min="1" max="10" title="Number of parallel browser windows">
+      </div>
       <div>
         <button id="amzRunBtn" class="btn btn-success">&#9654; Download Orders</button>
       </div>
@@ -7796,6 +7800,7 @@ $pickManyBtn.addEventListener('click', function() {
 
 
     var $shipDay = document.getElementById('amzShipDay');
+    var $windows = document.getElementById('amzWindows');
     var $browserBtn = document.getElementById('amzBrowserBtn');
     var $browserStatus = document.getElementById('amzBrowserStatus');
     var $runBtn = document.getElementById('amzRunBtn');
@@ -7955,6 +7960,7 @@ $ship.addEventListener('change', function(){ $runBtn.disabled = !this.value; });
         var shipFolder = $ship.value
         if(!shipFolder){ showAlert('danger', 'Select a ship folder first.'); return; }
         var day = $shipDay.value;
+        var winCount = Math.max(1, Math.min(10, parseInt(($windows && $windows.value) || '6', 10) || 6));
 
         $runBtn.disabled = true;
         $stopBtn.style.display = 'inline-block';
@@ -7974,7 +7980,7 @@ $ship.addEventListener('change', function(){ $runBtn.disabled = !this.value; });
         fetch('/amazon-download/start', {
             method: 'POST',
             headers: {'Content-Type':'application/json'},
-            body: JSON.stringify({ship_day: day, ship_folder: shipFolder})
+            body: JSON.stringify({ship_day: day, ship_folder: shipFolder, windows: winCount})
         })
         .then(function(r){ return r.json(); })
         .then(function(d){

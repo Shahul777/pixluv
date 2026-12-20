@@ -2570,11 +2570,11 @@ _MAX_PARALLEL_TABS = max(1, int(os.environ.get("AMAZON_DL_TABS", "6") or 6))
 _TAB_LAUNCH_STAGGER_SEC = 0.7
 
 
-def _parallel_tab_count(total_orders: int) -> int:
+def _parallel_tab_count(total_orders: int, max_tabs: int | None = None) -> int:
     if total_orders < 2:
         return 1
-    cpu = os.cpu_count() or 2
-    return max(1, min(total_orders, _MAX_PARALLEL_TABS, max(1, cpu // 2)))
+    limit = _MAX_PARALLEL_TABS if max_tabs is None else max(1, min(10, int(max_tabs)))
+    return max(1, min(total_orders, limit))
 
 
 def _apply_deferred_save_failures(slots: list[dict | None],
@@ -2820,7 +2820,8 @@ def _process_orders_parallel(context, main_page, orders: list[dict],
 
 # ── Main Processing Thread ──────────────────────────────────────────────────
 
-def _run_download(base_folder_path: str, ship_day: str, task_id: str):
+def _run_download(base_folder_path: str, ship_day: str, task_id: str,
+                  windows: int = _MAX_PARALLEL_TABS):
     """Main worker thread: process all unshipped orders for the given ship day."""
     q = _get_q(task_id)
     if q is None:
@@ -2991,7 +2992,7 @@ def _run_download(base_folder_path: str, ship_day: str, task_id: str):
         # (and the report) keep the original order regardless of which tab
         # finished first.
         slots: list[dict | None] = [None] * total_orders
-        n_tabs = _parallel_tab_count(total_orders)
+        n_tabs = _parallel_tab_count(total_orders, windows)
         stopped_mid_run = False
 
         if n_tabs <= 1:
@@ -3337,16 +3338,22 @@ def ad_start():
     if not target.is_dir():
         return jsonify({"error": f"Folder not found: {ship_folder}"}), 400
 
+    try:
+        req_win = int(data.get("windows") if data.get("windows") is not None else _MAX_PARALLEL_TABS)
+    except (TypeError, ValueError):
+        req_win = _MAX_PARALLEL_TABS
+    windows = max(1, min(10, req_win))
+
     task_id = f"amz_{int(time.time() * 1000)}"
     _new_q(task_id)
 
     thread = threading.Thread(
-        target=_run_download, args=(str(target), ship_day, task_id), daemon=True,
+        target=_run_download, args=(str(target), ship_day, task_id, windows), daemon=True,
     )
 
     thread.start()
 
-    return jsonify({"task_id": task_id, "ship_day": ship_day, "ship_folder": str(target)})
+    return jsonify({"task_id": task_id, "ship_day": ship_day, "ship_folder": str(target), "windows": windows})
 
 
 @amazon_bp.route("/amazon-download/progress/<task_id>")
