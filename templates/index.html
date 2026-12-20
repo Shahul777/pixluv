@@ -3756,6 +3756,25 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
 .pv-cell .pv-bright-clone { position: absolute; z-index: 1; overflow: hidden; inset: 0; pointer-events: none; display: none; }
 .pv-cell.pv-active .pv-bright-clone { display: block; }
 .pv-cell .pv-bright-clone img { position: absolute; opacity: 1; user-select: none; -webkit-user-drag: none; pointer-events: none; }
+.pv-cell.pv-ambi-on { background: transparent; }
+.pv-cell .pv-ambi-wrap { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 0; display: none; }
+.pv-cell.pv-ambi-on .pv-ambi-wrap { display: block; }
+.pv-cell .pv-ambi-wrap img.pv-ambi-bg {
+  position: absolute; opacity: 1; filter: blur(10px) brightness(0.9);
+  pointer-events: none; user-select: none; -webkit-user-drag: none;
+}
+.pv-cell.pv-active .pv-ambi-wrap img.pv-ambi-bg { opacity: 0.35; }
+.pv-cell .pv-bright-clone img.pv-ambi-clone {
+  position: absolute; opacity: 1; filter: blur(10px) brightness(0.9);
+  pointer-events: none; user-select: none; -webkit-user-drag: none; display: none;
+}
+.pv-cell.pv-ambi-on .pv-bright-clone img.pv-ambi-clone { display: block; }
+.pv-btn.pv-blur-active {
+  background: linear-gradient(135deg, #6d28d9, #7c3aed) !important;
+  border-color: rgba(167, 139, 250, 0.75) !important;
+  color: #ffffff !important;
+  box-shadow: 0 0 10px rgba(124, 58, 237, 0.45);
+}
 .pv-cell-index {
   position: absolute; top: 2px; left: 4px; font-size: 9px;
   color: rgba(0, 0, 0, 0.4); font-weight: 700; z-index: 4; pointer-events: none;
@@ -3824,6 +3843,7 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
       <button type="button" id="pvAiAutoBtn" class="btn btn-primary pv-btn" title="AI Face-Safe Auto-Frame Current Board" style="padding:7px 11px;font-size:0.74rem;display:inline-flex;align-items:center;gap:4px;">&#10024; AI Place</button>
       <button type="button" id="pvAiAutoNextBtn" class="btn btn-primary pv-btn" title="AI Place All Boards & Auto Save & Next" style="padding:7px 11px;font-size:0.74rem;display:inline-flex;align-items:center;gap:4px;background:linear-gradient(135deg,#059669,#10b981);border-color:rgba(16,185,129,0.55);">&#9889; AI &amp; Next</button>
       <button type="button" id="pvAiStopBtn" class="btn btn-outline pv-btn" style="display:none;color:#f87171;border-color:rgba(239,68,68,0.45);font-size:0.72rem;padding:6px 10px;">&#9632; Stop AI</button>
+      <button type="button" id="pvBlurBtn" class="btn btn-outline pv-btn" title="Ambilight / Pillarbox Blur on Fit or zoomed-out photos" style="padding:7px 10px;font-size:0.74rem;display:inline-flex;align-items:center;gap:4px;">&#10023; Blur Fit: OFF</button>
       <button id="pvSaveBtn" class="btn btn-success pv-btn">&#10003;</button>
     <button id="pvLockBtn" class="pv-lock-btn" title="unlock to drag this bar">&#128274;</button> 
     
@@ -6177,6 +6197,7 @@ head.innerHTML = meta;
   var $orderName = document.getElementById('pvOrderName');
   var $pdfLabel  = document.getElementById('pvPdfLabel');
   var $saveBtn   = document.getElementById('pvSaveBtn');
+  var $blurBtn   = document.getElementById('pvBlurBtn');
   // var $resetBtn  = document.getElementById('pvResetBtn');
   var $actions = document.getElementById('pvActions');
   var $lockBtn   = document.getElementById('pvLockBtn');
@@ -6191,6 +6212,67 @@ head.innerHTML = meta;
   var _layoutInfo = null;
   var SCALE = 1;          // px-per-inch scale for on-screen rendering
   var _rotatedView = false; // true when sheet is shown in landscape
+  var _manualBlurOn = false;
+
+  function _isCellBlurActive(cd) {
+    return !!(cd && cd.mode === 'fit' && (_manualBlurOn || cd.aiBlur));
+  }
+
+  function _updateBlurBtnUi() {
+    if (!$blurBtn) return;
+    var hasAiBlur = _cells.some(function (c) { return c.mode === 'fit' && !!c.aiBlur; });
+    if (_manualBlurOn) {
+      $blurBtn.classList.add('pv-blur-active');
+      $blurBtn.innerHTML = '&#10023; Blur Fit: ON';
+    } else if (hasAiBlur) {
+      $blurBtn.classList.add('pv-blur-active');
+      $blurBtn.innerHTML = '&#10023; Blur Fit: AI';
+    } else {
+      $blurBtn.classList.remove('pv-blur-active');
+      $blurBtn.innerHTML = '&#10023; Blur Fit: OFF';
+    }
+  }
+
+  function _syncAmbilight(cd) {
+    if (!cd || !cd.el) return;
+    var active = _isCellBlurActive(cd);
+    cd.el.classList.toggle('pv-ambi-on', active);
+    if (!active) return;
+    var natW = (cd.imgEl && cd.imgEl.naturalWidth) || cd.fillW || cd.frameW;
+    var natH = (cd.imgEl && cd.imgEl.naturalHeight) || cd.fillH || cd.frameH;
+    var rot = ((cd.rotation || 0) % 360 + 360) % 360;
+    var swapped = (rot === 90 || rot === 270);
+    var fillScale = swapped
+      ? Math.max(cd.frameW / natH, cd.frameH / natW)
+      : Math.max(cd.frameW / natW, cd.frameH / natH);
+    var bgW = Math.round(natW * fillScale);
+    var bgH = Math.round(natH * fillScale);
+    var bgL = Math.round((cd.frameW - bgW) / 2);
+    var bgT = Math.round((cd.frameH - bgH) / 2);
+    var tfm = (rot ? ('rotate(' + rot + 'deg) ') : '') + 'scale(1.12)';
+    [cd.ambiImg, cd.ambiCloneImg].forEach(function (el) {
+      if (!el) return;
+      el.style.width = bgW + 'px';
+      el.style.height = bgH + 'px';
+      el.style.left = bgL + 'px';
+      el.style.top = bgT + 'px';
+      el.style.transformOrigin = 'center center';
+      el.style.transform = tfm;
+    });
+  }
+
+  if ($blurBtn) {
+    $blurBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var currentlyActive = _manualBlurOn || _cells.some(function (c) { return c.mode === 'fit' && !!c.aiBlur; });
+      _manualBlurOn = !currentlyActive;
+      if (!_manualBlurOn) {
+        _cells.forEach(function (c) { c.aiBlur = false; });
+      }
+      _cells.forEach(function (c) { _syncAmbilight(c); });
+      _updateBlurBtnUi();
+    });
+  }
 
   var $pvPdfTotal = document.getElementById('pvPdfTotal');
   function _pvResetPdfTotal(){
@@ -6227,6 +6309,8 @@ head.innerHTML = meta;
     _layoutInfo = pv;
     _cells = [];
     _activeCell = null;
+    _manualBlurOn = false;
+    _updateBlurBtnUi();
 
     _hideFocus();
 
@@ -6364,6 +6448,17 @@ head.innerHTML = meta;
     zoomWrap.appendChild(zoomOutBtn);
     cellEl.appendChild(zoomWrap);
 
+      // Ambilight blurred background wrapper (shown when cell is fit + blur enabled)
+      var ambiWrap = document.createElement('div');
+      ambiWrap.className = 'pv-ambi-wrap';
+      var ambiImg = document.createElement('img');
+      ambiImg.className = 'pv-ambi-bg';
+      if (pv.images[i]) {
+        ambiImg.src = pv.images[i];
+      }
+      ambiWrap.appendChild(ambiImg);
+      cellEl.appendChild(ambiWrap);
+
       // Image element (oversized, draggable)
       var imgEl = document.createElement('img');
       if (pv.images[i]) {
@@ -6418,6 +6513,7 @@ head.innerHTML = meta;
             cd.offX = ix;
             cd.offY = iy;
             _syncClone(cd);
+            _syncAmbilight(cd);
             _focusSync(cd);
           }
         };
@@ -6452,16 +6548,23 @@ head.innerHTML = meta;
         mode: 'fill',
         rotation: 0,
         zoom: 1.0,
+        aiBlur: false,
+        ambiImg: ambiImg,
       };
       _cells.push(cellData);
 
       // Bright clone: a clipped copy of the image shown at full opacity inside the frame
       var cloneWrap = document.createElement('div');
       cloneWrap.className = 'pv-bright-clone';
+      var ambiCloneImg = document.createElement('img');
+      ambiCloneImg.className = 'pv-ambi-clone';
+      ambiCloneImg.src = imgEl.src;
+      cloneWrap.appendChild(ambiCloneImg);
       var cloneImg = document.createElement('img');
       cloneImg.src = imgEl.src;
       cloneWrap.appendChild(cloneImg);
       cellEl.appendChild(cloneWrap);
+      cellData.ambiCloneImg = ambiCloneImg;
       cellData.cloneImg = cloneImg;
       cellData.cloneWrap = cloneWrap;
 
@@ -6474,9 +6577,9 @@ head.innerHTML = meta;
           e.stopPropagation();
           e.preventDefault();
           if (cd_.mode === 'fill') {
-            _applyCellLayout(cd_, { mode: 'fit' });
+            _applyCellLayout(cd_, { mode: 'fit', manualModeChange: true });
           } else {
-            _applyCellLayout(cd_, { mode: 'fill', zoom: 1.0, x: 0.5, y: 0.5 });
+            _applyCellLayout(cd_, { mode: 'fill', zoom: 1.0, x: 0.5, y: 0.5, manualModeChange: true });
           }
         }
         btn_.addEventListener('click', doToggle);
@@ -6495,7 +6598,7 @@ head.innerHTML = meta;
     // Attach zoom handlers
     (function (cd_) {
         function applyZoom() {
-            _applyCellLayout(cd_, { useRawZoom: true, zoom: cd_.zoom, x: 0.5, y: 0.5 });
+            _applyCellLayout(cd_, { useRawZoom: true, zoom: cd_.zoom, x: 0.5, y: 0.5, manualModeChange: true });
         }
         cd_.zoomInBtn.addEventListener('click', function (e) {
             e.stopPropagation();
@@ -6716,11 +6819,22 @@ function _renderFocus(cd) {
       cd.el.style.cursor = 'grab';
     }
 
+    if (typeof opts.aiBlur === 'boolean') {
+      cd.aiBlur = opts.aiBlur;
+    } else if (opts.manualModeChange) {
+      cd.aiBlur = false;
+    }
+    if (cd.mode !== 'fit') {
+      cd.aiBlur = false;
+    }
+
     cd.imgEl.style.width = cd.displayW + 'px';
     cd.imgEl.style.height = cd.displayH + 'px';
     cd.imgEl.style.left = cd.offX + 'px';
     cd.imgEl.style.top = cd.offY + 'px';
     _syncClone(cd);
+    _syncAmbilight(cd);
+    _updateBlurBtnUi();
     _focusSync(cd);
     if (opts.aiTuned) {
       cd.el.classList.add('pv-ai-tuned');
@@ -7018,7 +7132,8 @@ window.addEventListener('resize', function () {
         y: Math.round(oy * 1000) / 1000,
         mode: cd.mode,
         rotation: m.rot,
-        zoom: Math.round(cd.zoom * 100) / 100
+        zoom: Math.round(cd.zoom * 100) / 100,
+        blur: _isCellBlurActive(cd)
       };
     });
 
@@ -7123,13 +7238,15 @@ window.addEventListener('resize', function () {
       placements.forEach(function (p) {
         var cd = _cells[p.index];
         if (!cd || !cd.imgEl) return;
+        var isFit = (p.mode === 'fit') || (p.zoom != null && Number(p.zoom) < 1.0);
         _applyCellLayout(cd, {
-          mode: p.mode === 'fit' ? 'fit' : 'fill',
+          mode: isFit ? 'fit' : 'fill',
           rotation: Number(p.rotation || 0),
           zoom: Number(p.zoom || 1.0),
           x: p.x,
           y: p.y,
           aiTuned: true,
+          aiBlur: isFit,
           reason: p.reason || ''
         });
         tuned += 1;
@@ -7149,6 +7266,7 @@ window.addEventListener('resize', function () {
 (function () {
   var $baseInput = document.getElementById('m6Base');
   var $saveBase  = document.getElementById('m6SaveBase');
+  if (!$baseInput || !$saveBase) return;
   var $files     = document.getElementById('m6Files');
   var $runBtn    = document.getElementById('m6RunBtn');
   var $pill      = document.getElementById('m6Pill');
@@ -7973,6 +8091,7 @@ $ship.addEventListener('change', function(){ $runBtn.disabled = !this.value; });
 (function() {
 var $baseFolder = document.getElementById('waBaseFolder');
 var $saveFolder = document.getElementById('waSaveFolder');
+    if (!$baseFolder || !$saveFolder) return;
     var $group = document.getElementById('waGroup');
     var $saveGroup = document.getElementById('waSaveGroup');
     var $launchBtn = document.getElementById('waLaunchBtn');
@@ -10943,7 +11062,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
       <div class="cp-brand">
         <div class="cp-avatar"><i class="ri-robot-2-fill"></i></div>
         <div>
-          <div class="cp-title">PixLuv PRO Copilot <span id="copilotEngineBadge" style="font-size:0.63rem;padding:2px 6px;border-radius:99px;background:rgba(16,185,129,0.2);color:#6ee7b7;font-family:var(--font-mono);vertical-align:middle;">Local Smart</span></div>
+          <div class="cp-title">PixLuv PRO Copilot <span id="copilotEngineBadge" style="font-size:0.63rem;padding:2px 6px;border-radius:99px;background:rgba(16,185,129,0.2);color:#6ee7b7;font-family:var(--font-mono);vertical-align:middle;">Local Smart</span> <button type="button" id="copilotTokenBadge" title="Tokens used today (24h tracked in DB — click for details)" style="font-size:0.62rem;padding:2px 7px;border-radius:99px;background:rgba(56,189,248,0.16);border:1px solid rgba(56,189,248,0.35);color:#7dd3fc;font-family:var(--font-mono);vertical-align:middle;cursor:pointer;line-height:1.25;">0 tok</button></div>
           <div class="cp-sub" id="copilotSubStatus">Workspace &bull; Reports &bull; Polaroid AI Ready</div>
         </div>
       </div>
@@ -10959,6 +11078,9 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
       <button type="button" class="cp-pill-toggle on" id="copilotTrackBtn" title="Record workflow & Polaroid framing preferences cleanly into local memory">
         <i class="ri-eye-line"></i> <span>Track Moves: ON</span>
       </button>
+      <button type="button" class="cp-pill-toggle on" id="copilotAiPlaceBtn" title="Show or hide the AI Place & AI & Next buttons in Polaroid Placement Preview">
+        <i class="ri-magic-line"></i> <span>AI Place UI: ON</span>
+      </button>
       <button type="button" class="cp-pill-toggle auto" id="copilotAutoBtn" title="Allow hands-free execution & Polaroid Save-and-Next when commanded">
         <i class="ri-flashlight-line"></i> <span>Auto-Assist: OFF</span>
       </button>
@@ -10966,6 +11088,18 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
         <i class="ri-mic-ai-line"></i> <span>Hey Gemini: OFF</span>
       </button>
     </div>
+  </div>
+
+  <div id="copilotTokenPopover" style="display:none;background:rgba(11,16,30,0.98);border-bottom:1px solid rgba(56,189,248,0.28);padding:10px 12px;font-size:0.74rem;color:#e2e8f0;max-height:245px;overflow-y:auto;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:7px;">
+      <strong style="color:#7dd3fc;font-size:0.77rem;"><i class="ri-bar-chart-2-line"></i> API Token Usage (24h DB)</strong>
+      <div style="display:flex;gap:5px;">
+        <button type="button" id="copilotTokenRefreshBtn" class="btn-secondary" style="padding:2px 8px;font-size:0.68rem;">Refresh</button>
+        <button type="button" id="copilotTokenCloseBtn" class="btn-secondary" style="padding:2px 8px;font-size:0.68rem;">Close</button>
+      </div>
+    </div>
+    <div id="copilotTokenSummaryGrid" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:8px;"></div>
+    <div id="copilotTokenRecentList" style="font-family:var(--font-mono);font-size:0.68rem;color:#94a3b8;line-height:1.45;"></div>
   </div>
 
   <div class="cp-quick-bar" id="copilotQuickBar">
@@ -11080,6 +11214,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
   var st = {
     open: false,
     trackMoves: true,
+    polaroidAiButtons: true,
     autoAssistant: false,
     wakeWord: false,
     voiceReply: false,
@@ -11112,10 +11247,32 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
     return html;
   }
 
+  function syncPolaroidAiButtonsVisibility() {
+    var show = st.polaroidAiButtons !== false;
+    var b1 = $('pvAiAutoBtn');
+    var b2 = $('pvAiAutoNextBtn');
+    var bStop = $('pvAiStopBtn');
+    var stEl = $('pvAiStatus');
+    if (b1) b1.style.display = show ? 'inline-flex' : 'none';
+    if (b2) b2.style.display = show ? 'inline-flex' : 'none';
+    if (!show) {
+      st.queueAuto = false;
+      if (bStop) bStop.style.display = 'none';
+      if (stEl) stEl.style.display = 'none';
+    }
+  }
+
   function refreshHeaderUI() {
     var tb = $('copilotTrackBtn');
     tb.classList.toggle('on', st.trackMoves);
     tb.innerHTML = '<i class="ri-eye-' + (st.trackMoves ? 'line' : 'off-line') + '"></i> <span>Track Moves: ' + (st.trackMoves ? 'ON' : 'OFF') + '</span>';
+
+    var apb = $('copilotAiPlaceBtn');
+    if (apb) {
+      apb.classList.toggle('on', st.polaroidAiButtons);
+      apb.innerHTML = '<i class="ri-magic-line"></i> <span>AI Place UI: ' + (st.polaroidAiButtons ? 'ON' : 'OFF') + '</span>';
+    }
+    syncPolaroidAiButtonsVisibility();
 
     var ab = $('copilotAutoBtn');
     ab.classList.toggle('on', st.autoAssistant);
@@ -11186,6 +11343,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
         if (!d || !d.ok) return;
         st.hasApiKey = !!d.has_api_key;
         st.trackMoves = !!d.track_moves;
+        st.polaroidAiButtons = d.polaroid_ai_buttons !== false;
         st.autoAssistant = !!d.auto_assistant;
         st.wakeWord = !!d.wake_word;
         st.voiceReply = !!d.voice_reply;
@@ -11202,8 +11360,69 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
         }
         refreshHeaderUI();
         refreshTelegramStatus();
+        loadTokenUsage();
+        if (!st._tokenPoll) {
+          st._tokenPoll = setInterval(function () {
+            if (st.open) loadTokenUsage();
+          }, 12000);
+        }
         if (st.wakeWord) startWakeListener();
       })
+      .catch(function () {});
+  }
+
+  function fmtTok(n) {
+    n = Number(n || 0);
+    if (n >= 1000000) return (n / 1000000).toFixed(2).replace(/\.00$/, '') + 'M';
+    if (n >= 10000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+    return n.toLocaleString();
+  }
+
+  function refreshTokenUsage(u) {
+    if (!u || !u.ok) return;
+    st.tokenUsage = u;
+    var badge = $('copilotTokenBadge');
+    if (badge) {
+      badge.textContent = fmtTok(u.today_total_tokens) + ' tok';
+      badge.title = 'Today: ' + Number(u.today_total_tokens || 0).toLocaleString() +
+        ' tokens (' + Number(u.today_prompt_tokens || 0).toLocaleString() + ' in / ' +
+        Number(u.today_output_tokens || 0).toLocaleString() + ' out, ' + (u.today_calls || 0) + ' calls) | ' +
+        '24h: ' + Number(u.last_24h_total_tokens || 0).toLocaleString() + ' tokens | Key: ' + (u.api_key_masked || 'None');
+    }
+    var pop = $('copilotTokenPopover');
+    if (pop && pop.style.display !== 'none') {
+      var grid = $('copilotTokenSummaryGrid');
+      if (grid) {
+        grid.innerHTML =
+          '<div style="background:rgba(15,23,42,0.9);border:1px solid rgba(56,189,248,0.22);border-radius:8px;padding:6px 8px;">' +
+            '<div style="color:#94a3b8;font-size:0.66rem;">TODAY (' + esc(u.date || '') + ')</div>' +
+            '<div style="color:#f8fafc;font-weight:700;font-size:0.84rem;font-family:var(--font-mono);">' + Number(u.today_total_tokens || 0).toLocaleString() + ' tok</div>' +
+            '<div style="color:#64748b;font-size:0.65rem;">In ' + fmtTok(u.today_prompt_tokens) + ' / Out ' + fmtTok(u.today_output_tokens) + ' &bull; ' + (u.today_calls || 0) + ' calls</div>' +
+          '</div>' +
+          '<div style="background:rgba(15,23,42,0.9);border:1px solid rgba(139,92,246,0.22);border-radius:8px;padding:6px 8px;">' +
+            '<div style="color:#94a3b8;font-size:0.66rem;">LAST 24 HOURS</div>' +
+            '<div style="color:#ddd6fe;font-weight:700;font-size:0.84rem;font-family:var(--font-mono);">' + Number(u.last_24h_total_tokens || 0).toLocaleString() + ' tok</div>' +
+            '<div style="color:#64748b;font-size:0.65rem;">Key: ' + esc(u.api_key_masked || 'Not set') + ' &bull; ' + (u.last_24h_calls || 0) + ' calls</div>' +
+          '</div>';
+      }
+      var listEl = $('copilotTokenRecentList');
+      if (listEl) {
+        var srcs = (u.by_source || []).map(function (s) {
+          return esc(s.source) + ': <b>' + Number(s.total_tokens || 0).toLocaleString() + '</b> (' + (s.calls || 0) + 'x)';
+        }).join(' &bull; ');
+        var recHtml = (u.recent || []).slice(0, 8).map(function (r) {
+          return '<div>' + esc((r.created_at || '').slice(11, 19)) + ' &bull; ' + esc(r.source) + ' (' + esc(r.model) + ') &rarr; <b>' + Number(r.total_tokens || 0).toLocaleString() + '</b> tok</div>';
+        }).join('');
+        listEl.innerHTML = (srcs ? '<div style="margin-bottom:5px;color:#cbd5e1;">' + srcs + '</div>' : '') +
+          (recHtml || '<div>No Gemini API calls recorded in the last 24 hours.</div>');
+      }
+    }
+  }
+
+  function loadTokenUsage() {
+    fetch('/copilot/tokens')
+      .then(function (r) { return r.json(); })
+      .then(function (u) { refreshTokenUsage(u); })
       .catch(function () {});
   }
 
@@ -11218,6 +11437,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
         if (d && d.ok) {
           st.hasApiKey = !!d.has_api_key;
           st.trackMoves = !!d.track_moves;
+          st.polaroidAiButtons = d.polaroid_ai_buttons !== false;
           st.autoAssistant = !!d.auto_assistant;
           st.wakeWord = !!d.wake_word;
           st.voiceReply = !!d.voice_reply;
@@ -11392,10 +11612,12 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
         }
         var pls = d.placements || [];
         var count = bridge.applyPlacements(pls);
+        if (d.token_usage) refreshTokenUsage(d.token_usage);
         var facesTotal = pls.reduce(function (acc, p) { return acc + (p.faces || 0); }, 0);
         var rotsTotal = pls.filter(function (p) { return (p.rotation || 0) !== 0; }).length;
         var fitsTotal = pls.filter(function (p) { return p.mode === 'fit'; }).length;
-        var summary = 'AI framed ' + count + ' slot(s): ' + facesTotal + ' face(s)' +
+        var engTag = (d.ai_engine && d.ai_engine.indexOf('gemini:') === 0) ? 'AI Vision' : 'OpenCV';
+        var summary = engTag + ' framed ' + count + ' slot(s): ' + facesTotal + ' face(s)' +
           (rotsTotal ? (', ' + rotsTotal + ' rot') : '') +
           (fitsTotal ? (', ' + fitsTotal + ' fit') : '') +
           ' (' + d.elapsed_ms + 'ms)';
@@ -11566,8 +11788,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
             : '';
           appendMessage('assistant', 'Step 2/3: WhatsApp synced' + readyInfo + ' — closing check browser windows before starting download…', 'action-runner');
           return sleepMs(800).then(closeWaBrowsers).then(function () { return sleepMs(1400); });
-        })
-        .then(function () {
+        })       .then(function () {
           var maxAttempts = 4;
           function tryRun(attempt) {
             appendMessage(
@@ -11592,7 +11813,11 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
               if (isRetryable && attempt < maxAttempts) {
                 appendMessage('assistant', 'Attempt ' + attempt + ' hit `' + esc(errMsg) + '` — resetting browsers and retrying…', 'action-runner');
                 return sleepMs(900)
-                  .then(closeWaBrowsers)
+
+
+
+
+                                  .then(closeWaBrowsers)
                   .then(function () { return sleepMs(1500); })
                   .then(function () { return tryRun(attempt + 1); });
               }
@@ -11696,6 +11921,9 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
           var lines = ['### Shipping Labels Created & Placed'];
           if (d.created && d.created.amazon) {
             var az = d.created.amazon;
+
+
+            
             lines.push('- **Amazon (`optimized_shipping_labels.pdf`)**: ' + az.input_count + ' input PDF(s) (`' + esc(az.inputs.join(', ')) + '`) &rarr; **`' + esc(az.output_folder) + '/label/' + esc(az.filename) + '`** (' + az.pages + ' page(s), ' + az.size_kb + ' KB)');
           }
           if (d.created && d.created.flipkart) {
@@ -12112,6 +12340,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
           return;
         }
         appendMessage('assistant', d.reply, d.engine, d.actions || []);
+        if (d.token_usage) refreshTokenUsage(d.token_usage);
         speakBrief(d.reply);
         if ((st.autoAssistant || (Array.isArray(d.actions) && d.actions[0] && d.actions[0].auto_execute)) && Array.isArray(d.actions) && d.actions.length) {
           executeAction(d.actions[0]);
@@ -12149,7 +12378,8 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
   };
   window._copilotOnPreviewOpen = function (pv, taskId) {
     if ($('pvAiStatus')) $('pvAiStatus').style.display = 'none';
-    if (st.queueAuto) {
+    syncPolaroidAiButtonsVisibility();
+    if (st.queueAuto && st.polaroidAiButtons) {
       executePolaroidAutoPlace(true);
     }
   };
@@ -12236,8 +12466,28 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
   $('copilotFab').addEventListener('click', function () {
     st.open = !st.open;
     $('copilotDrawer').classList.toggle('open', st.open);
-    if (st.open) $('copilotInput').focus();
+    if (st.open) {
+      loadTokenUsage();
+      $('copilotInput').focus();
+    }
   });
+  if ($('copilotTokenBadge')) {
+    $('copilotTokenBadge').addEventListener('click', function () {
+      var pop = $('copilotTokenPopover');
+      if (!pop) return;
+      var show = pop.style.display === 'none';
+      pop.style.display = show ? 'block' : 'none';
+      if (show) loadTokenUsage();
+    });
+  }
+  if ($('copilotTokenCloseBtn')) {
+    $('copilotTokenCloseBtn').addEventListener('click', function () {
+      if ($('copilotTokenPopover')) $('copilotTokenPopover').style.display = 'none';
+    });
+  }
+  if ($('copilotTokenRefreshBtn')) {
+    $('copilotTokenRefreshBtn').addEventListener('click', function () { loadTokenUsage(); });
+  }
   $('copilotCloseBtn').addEventListener('click', function () {
     st.open = false;
     $('copilotDrawer').classList.remove('open');
@@ -12253,6 +12503,11 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
   $('copilotTrackBtn').addEventListener('click', function () {
     saveConfigPatch({ track_moves: !st.trackMoves });
   });
+  if ($('copilotAiPlaceBtn')) {
+    $('copilotAiPlaceBtn').addEventListener('click', function () {
+      saveConfigPatch({ polaroid_ai_buttons: !st.polaroidAiButtons });
+    });
+  }
   $('copilotAutoBtn').addEventListener('click', function () {
     saveConfigPatch({ auto_assistant: !st.autoAssistant });
   });
@@ -12555,6 +12810,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
   loadConfig();
   loadHistory();
 })();
+
 </script>
 </body>
 </html>

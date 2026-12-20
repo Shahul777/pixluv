@@ -1,6 +1,7 @@
 import csv
 import json
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +17,72 @@ SAFE_REPORTS_DIR = Path(r"C:\PIXLUVREPORTS")
 HISTORY_JSON = SAFE_REPORTS_DIR / "wholesome_daily_history.json"
 HISTORY_CSV = SAFE_REPORTS_DIR / "wholesome_daily_history.csv"
 SNAPSHOTS_DIR = SAFE_REPORTS_DIR / "daily_snapshots"
+
+# Size/platform folders that use ship-X-Y-* naming rather than a calendar DD-MM date.
+_NON_DATE_SHIP_PAIRS = {(1, 1), (2, 2), (3, 2), (3, 3), (4, 6)}
+_SHIP_DATE_RE = re.compile(r"^ship-(\d{1,2})-(\d{1,2})-(image|output)$", re.I)
+
+
+def parse_ship_folder_date(folder_name: str, reference_year: int | None = None) -> str | None:
+    """Parse Amazon ship folder names like ``ship-11-12-image`` -> ``2026-12-11``.
+
+    Uses ``datetime.now().year`` when ``reference_year`` is omitted, and ignores
+    size/platform folders such as ``ship-1-1-*``, ``ship-3-3-*``, ``ship-4-6-*``.
+    """
+    m = _SHIP_DATE_RE.match((folder_name or "").strip())
+    if not m:
+        return None
+    day = int(m.group(1))
+    month = int(m.group(2))
+    if (day, month) in _NON_DATE_SHIP_PAIRS:
+        return None
+    year = reference_year if reference_year is not None else datetime.now().year
+    try:
+        return datetime(year, month, day).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def infer_date_from_base_folder(
+    path_or_base: Path | str,
+    reference_year: int | None = None,
+) -> str | None:
+    """Infer ``YYYY-MM-DD`` from an Amazon ship folder name in the Base Folder."""
+    p = Path(path_or_base)
+    direct = parse_ship_folder_date(p.name, reference_year=reference_year)
+    if direct:
+        return direct
+
+    search_roots: list[Path] = []
+    if p.is_dir():
+        search_roots.append(p)
+    if p.parent != p and p.parent.is_dir():
+        search_roots.append(p.parent)
+
+    candidates: list[tuple[int, float, str]] = []
+    for root in search_roots:
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for sub in entries:
+            if not sub.is_dir():
+                continue
+            dt_str = parse_ship_folder_date(sub.name, reference_year=reference_year)
+            if not dt_str:
+                continue
+            is_image = 1 if sub.name.lower().endswith("-image") else 0
+            try:
+                mtime = sub.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            candidates.append((is_image, mtime, dt_str))
+        if candidates:
+            break
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return candidates[0][2]
 
 CSV_HEADERS = [
     "date",
@@ -153,7 +220,7 @@ def _compute_today_summary(base_path: Path, triggered_by: str, date_str: str | N
             if r.get("type") == "amazon_download":
                 amazon_orders += int((r.get("metrics") or {}).get("all_processed", 0) or 0)
 
-    today = date_str or datetime.now().strftime("%Y-%m-%d")
+    today = date_str or infer_date_from_base_folder(base_path) or datetime.now().strftime("%Y-%m-%d")
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     return {

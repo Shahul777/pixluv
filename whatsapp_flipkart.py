@@ -92,7 +92,7 @@ STATUS_JS = """() => {
 
 # Helper API installed into the page once WA-JS is ready (window.__fkwa).
 HELPER_JS = r"""() => {
-  if (window.__fkwa && window.__fkwa.v === 8) return true;
+  if (window.__fkwa && window.__fkwa.v === 9) return true;
   const WPP = window.WPP;
   const str = (v) => (typeof v === 'string' ? v : '');
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -330,8 +330,10 @@ HELPER_JS = r"""() => {
     return result;
   }
 
-  async function messages(chatId, media) {
-    const opts = media ? { count: -1, media } : { count: -1 };
+  async function messages(chatId, media, anchorId) {
+    const opts = { count: -1 };
+    if (media) opts.media = media;
+    if (anchorId) opts.id = anchorId;
     const list = await withTimeout(WPP.chat.getMessages(chatId, opts), 60000, 'Reading messages');
     return Array.isArray(list) ? list : [];
   }
@@ -352,6 +354,28 @@ const remoteOf = (m) => {
   const r = m && m.id && m.id.remote;
   return r ? r._serialized || String(r) : '';
 };
+
+// Collect messages already hydrated in WhatsApp's Chat.msgs & MsgStore across
+// every equivalent @lid / @c.us JID for this contact.
+function storeModelsFor(ids) {
+  const out = [];
+  for (const cid of ids) {
+    try {
+      const c = WPP.chat.get(cid);
+      const col = c && c.msgs;
+      const arr = col && (typeof col.getModelsArray === 'function' ? col.getModelsArray() : col._models);
+      for (const m of arr || []) out.push(m);
+    } catch (_) {}
+  }
+  try {
+    const ms = WPP.whatsapp && WPP.whatsapp.MsgStore;
+    const allM = ms && (typeof ms.getModelsArray === 'function' ? ms.getModelsArray() : ms._models);
+    for (const m of allM || []) {
+      if (ids.has(remoteOf(m))) out.push(m);
+    }
+  } catch (_) {}
+  return uniq(out);
+}
 
 // Every id this chat's messages can be stored under (phone number and
 // privacy @lid form of the same contact).
@@ -397,14 +421,46 @@ async function scan(chatId) {
   // WA-JS's media queries are NOT limited to one chat (they returned media
   // of every chat), so every list is filtered to this chat's messages.
   const mine = (list) => (list || []).filter((m) => ids.has(remoteOf(m)));
-  const rawAll = uniq(await messages(chatId));
-  let all = mine(rawAll);
-  // ids did not match but the list is clearly one chat: use it
-  if (!all.length && new Set(rawAll.map(remoteOf)).size === 1) all = rawAll;
+  const storeMsgs = storeModelsFor(ids);
+
   let mediaTab = [], docsTab = [], linksTab = [];
   try { mediaTab = mine(uniq(await messages(chatId, 'all'))); } catch (_) {}
   try { docsTab = mine(uniq(await messages(chatId, 'document'))); } catch (_) {}
   try { linksTab = mine(uniq(await messages(chatId, 'url'))); } catch (_) {}
+
+  let rawAll = uniq(await messages(chatId));
+  let all = mine(rawAll);
+  // ids did not match but the list is clearly one chat: use it
+  if (!all.length && new Set(rawAll.map(remoteOf)).size === 1) all = rawAll;
+
+  // When chat.lastReceivedKey is missing (cold/@lid chat), getMessages(id) without
+  // an anchor immediately returns [] ("chat 0"). Retry with a known message anchor
+  // from storeMsgs/mediaTab/docsTab and pull from alternate JIDs in `ids`.
+  if (!all.length) {
+    for (const altId of ids) {
+      if (altId === chatId) continue;
+      try {
+        const altRaw = mine(uniq(await messages(altId)));
+        if (altRaw.length) { rawAll = uniq([...rawAll, ...altRaw]); break; }
+      } catch (_) {}
+    }
+    const anchorSource = uniq([...storeMsgs, ...mediaTab, ...docsTab, ...linksTab]);
+    if (!mine(rawAll).length && anchorSource.length) {
+      const latest = anchorSource.reduce((a, b) => ((Number(b.t) || 0) > (Number(a.t) || 0) ? b : a), anchorSource[0]);
+      const anchor = msgId(latest);
+      if (anchor) {
+        try {
+          rawAll = uniq([...rawAll, ...mine(await messages(chatId, undefined, anchor)), latest]);
+        } catch (_) {}
+      }
+    }
+    all = mine(rawAll);
+    if (!all.length && new Set(rawAll.map(remoteOf)).size === 1) all = rawAll;
+  }
+
+  // Merge Chat/MsgStore models + media/doc/link indices into `all` so `itemsFull`
+  // never drops to 0 when WhatsApp's media index already has items.
+  all = uniq([...all, ...storeMsgs, ...mediaTab, ...docsTab, ...linksTab]);
 
   // Two candidate lists: WhatsApp's media index (what the Media / Docs tabs
   // use) and the full chat history.  Python picks the one matching the
@@ -652,14 +708,15 @@ function activeId() {
     return (await archivedModels()).length;
   }
 
-  window.__fkwa = {v:8, listArchived, archivedCount, findChatsByPhones, scan, fetchMany,
+  window.__fkwa = {v:9, listArchived, archivedCount, findChatsByPhones, scan, fetchMany,
                    open, close, unarchive, markUnread, markRead };
   return true;
 }"""
 
 # Reads the number next to "Media, links and docs" in the contact info panel.
 PANEL_COUNT_JS = r"""() => {
-  const label = /^media,?\s+links,?\s+and\s+docs$/i;
+  const label = /^media,?\s*(?:links,?\s*)?(?:and|&)?\s*docs$/i;
+  const fullRe = /media,?\s*(?:links,?\s*)?(?:and|&)?\s*docs\s*([\d,]+)/i;
   const ownText = (el) => {
     let s = '';
     for (const n of el.childNodes) if (n.nodeType === 3) s += n.nodeValue;
@@ -667,12 +724,13 @@ PANEL_COUNT_JS = r"""() => {
     return s || (el.childElementCount ? '' : (el.textContent || '').trim());
   };
   for (const el of document.querySelectorAll('#app span, #app div, #app button, #app li')) {
+    if (el.closest('#pane-side') || el.closest('#main')) continue;
     if (!label.test(ownText(el))) continue;
     let n = el;
     for (let i = 0; i < 6 && n; i++) {
       n = n.parentElement;
       if (!n) break;
-      const m = (n.innerText || '').replace(/\s+/g, ' ').match(/media,?\s+links,?\s+and\s+docs\s*([\d,]+)/i);
+      const m = (n.innerText || '').replace(/\s+/g, ' ').match(fullRe);
       if (m) return parseInt(m[1].replace(/,/g, ''), 10);
     }
   }
@@ -683,16 +741,35 @@ PANEL_COUNT_JS = r"""() => {
 # tiles / document rows and their tick boxes, the "N selected" counter and the
 # download button.  Pure DOM, no class names (they change with every release).
 UI_JS = r"""() => {
-  if (window.__fkui && window.__fkui.v === 5) return true;
+  if (window.__fkui && window.__fkui.v === 6) return true;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const rectOf = (el) => el.getBoundingClientRect();
   const visible = (el) => {
     const r = rectOf(el);
     return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
   };
-  const onRight = (el) => rectOf(el).left >= innerWidth * 0.45;
+  const paneRightX = () => {
+    const ps = document.querySelector('#pane-side');
+    if (ps) {
+      const pr = rectOf(ps);
+      if (pr.width > 80 && pr.right > 120) return pr.right;
+    }
+    return innerWidth * 0.28;
+  };
+  const onRight = (el) => {
+    if (!el || el.closest('#pane-side') || el.closest('#main')) return false;
+    const r = rectOf(el);
+    return r.width > 0 && r.height > 0 && (r.left + r.width / 2) >= paneRightX() - 8;
+  };
   const center = (el) => { const r = rectOf(el); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
-  const CHECKBOX = '[role="checkbox"], input[type="checkbox"], [aria-checked]';
+  const CHECKBOX = '[role="checkbox"], input[type="checkbox"], [aria-checked], [aria-label*="checkbox" i]';
+  const hasCheckedAttr = (el) => !!(el && (
+    (el.getAttribute && (
+      el.getAttribute('aria-checked') === 'true' ||
+      /^checkbox,\s*selected/i.test(el.getAttribute('aria-label') || '')
+    )) || el.checked === true
+  ));
+  const MEDIA_DOCS_RE = /^media,?\s*(links,?\s*)?(and|&)?\s*docs$/i;
 
 const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height > 0; };
   // Text of the element itself (its own text nodes), or of a leaf element.
@@ -722,68 +799,151 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
   }
   function tab(name) {
     const el = leafText(new RegExp('^' + name + '$', 'i'), true);
-    return el ? center(el) : null;
+    return el ? center(el.closest('[role="tab"], button, [role="button"]') || el) : null;
+  }
+  function infoScroller() {
+    let best = null, area = 0;
+    for (const el of document.querySelectorAll('#app div')) {
+      if (el.closest('#pane-side') || el.closest('#main')) continue;
+      if (!visible(el)) continue;
+      const r = rectOf(el);
+      if ((r.left + r.width / 2) < paneRightX() - 8) continue;
+      if (el.scrollHeight <= el.clientHeight + 8 || el.clientHeight < 120) continue;
+      const oy = getComputedStyle(el).overflowY;
+      if (oy !== 'auto' && oy !== 'scroll') continue;
+      if (r.width * r.height > area) { area = r.width * r.height; best = el; }
+    }
+    return best;
+  }
+  function scrollInfoPanel(step) {
+    const sc = infoScroller();
+    if (!sc) return { ok: false, atBottom: true };
+    if (step === 'top') sc.scrollTop = 0;
+    else sc.scrollTop = sc.scrollTop + (typeof step === 'number' ? step : 320);
+    return { ok: true, atBottom: sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4 };
   }
   function mediaLinksDocsEl() {
-    return findText(/^media,?\s+links,?\s+and\s+docs$/i, true, false);
+    let el = findText(MEDIA_DOCS_RE, true, false);
+    if (el) return el;
+    for (const b of document.querySelectorAll('#app button, #app [role="button"]')) {
+      if (!onRight(b) && !(!b.closest('#pane-side, #main') && rendered(b))) continue;
+      const al = b.getAttribute('aria-label') || '';
+      if (/media,?\s*links.*docs/i.test(al)) return b;
+    }
+    return null;
+  }
+  function actionableRow(el) {
+    let cur = el, best = null;
+    for (let i = 0; i < 5 && cur && cur !== document.body; i++) {
+      const r = rectOf(cur);
+      if (r.height > 105) break;
+      if (cur.matches && cur.matches('button, [role="button"], [tabindex="0"]')) {
+        best = cur;
+        break;
+      }
+      if (r.height >= 32) best = cur;
+      cur = cur.parentElement;
+    }
+    return best || el;
   }
   function mediaLinksDocs() {
     const el = mediaLinksDocsEl();
     if (!el) return null;
-    const btn = el.closest('button, [role="button"]') || el;
-    const r = rectOf(btn);
-    if (r.top < 110 || r.bottom > innerHeight - 40) {
-      btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const btn = actionableRow(el);
+    let r = rectOf(btn);
+    if (r.top < 120 || r.bottom > innerHeight - 40) {
+      const sc = infoScroller();
+      if (sc) {
+        const sr = rectOf(sc);
+        sc.scrollTop += r.top - (sr.top + 140);
+      } else {
+        btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+      }
+      r = rectOf(btn);
     }
+    if (r.top < 90 || r.bottom > innerHeight - 10) return null;
     return center(btn);
   }
   function clickMediaLinksDocs() {
     const el = mediaLinksDocsEl();
     if (!el) return false;
-    const btn = el.closest('button, [role="button"]') || el;
-    btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const btn = actionableRow(el);
+    const sc = infoScroller();
+    if (sc) {
+      sc.scrollTop += rectOf(btn).top - (rectOf(sc).top + 140);
+    } else {
+      btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+    }
     btn.click();
     return true;
   }
+  function hasDrawerCloseBtn() {
+    return !![...document.querySelectorAll('#app [aria-label="Close"], #app [data-icon="x"], #app [data-icon*="close" i]')].find(
+      (e) => visible(e) && onRight(e) && rectOf(e).top < 130
+    );
+  }
   // Contact / business info drawer is open
   function infoOpen() {
-    return !!(findText(/^(contact|business|group) info$/i, true) || mediaLinksDocs());
+    return !!(
+      findText(/^(contact|business|group)\s+info$/i, true) ||
+      mediaLinksDocsEl() ||
+      (hasDrawerCloseBtn() && findText(/^(about|phone number|add to contacts|block|safety tools|encryption|starred messages)$/i, true))
+    );
   }
   // Media / Docs / Links panel is open
   function galleryOpen() {
     return !!(leafText(/^docs$/i, true) && leafText(/^links$/i, true));
   }
-  // Click points in the chat header: name/number, profile picture, menu (⋮)
+  // Click points in the chat header: dedicated contact button, name/number, profile picture, menu (⋮)
   function headerTargets() {
     const header = document.querySelector('#main header');
-    if (!header) return null;
+    if (!header || !visible(header)) return null;
     const hr = rectOf(header);
-    const title = [...header.querySelectorAll('span[dir="auto"], span[title], div[title]')]
-      .find((e) => visible(e) && (e.textContent || '').trim());
-    const avatar = [...header.querySelectorAll('img, [data-icon*="default-user"], [data-icon*="avatar"]')]
-      .find(visible);
-    let menu = [...header.querySelectorAll('[data-icon="menu"], [data-icon*="more"], [aria-label="Menu"], [aria-label*="options" i]')]
-      .find(visible);
+    const contactBtn = [...header.querySelectorAll(
+      '[aria-label*="contact info" i], [aria-label*="profile details" i], [aria-label*="profile picture" i], [title*="contact info" i]'
+    )].find(visible);
+    const title = [...header.querySelectorAll(
+      'span[dir="auto"], span[title], div[title], [data-testid*="conversation-info-header"]'
+    )].find((e) => visible(e) && (e.textContent || '').trim());
+    const avatar = [...header.querySelectorAll(
+      '[aria-label*="profile" i], img, [data-icon*="default-user"], [data-icon*="avatar"]'
+    )].find(visible);
+    let menu = [...header.querySelectorAll(
+      '[data-icon="menu"], [data-icon*="more"], [aria-label="Menu"], [aria-label*="options" i]'
+    )].find(visible);
     if (menu) menu = menu.closest('button, [role="button"]') || menu;
+    const cBtn = contactBtn ? (contactBtn.closest('button, [role="button"]') || contactBtn) : null;
+    const tEl = title ? (title.closest('button, [role="button"]') || title) : null;
+    const aEl = avatar ? (avatar.closest('button, [role="button"]') || avatar) : null;
     return {
-      title: title ? center(title) : null,
-      avatar: avatar ? center(avatar) : null,
+      contactBtn: cBtn ? center(cBtn) : null,
+      title: tEl ? center(tEl) : null,
+      avatar: aEl ? center(aEl) : null,
       menu: menu ? center(menu) : null,
-      left: { x: hr.left + 90, y: hr.top + hr.height / 2 },
+      left: { x: hr.left + Math.min(120, Math.max(60, hr.width * 0.25)), y: hr.top + hr.height / 2 },
     };
   }
   function menuItem(re) {
-    for (const el of document.querySelectorAll('#app li, #app [role="menuitem"], #app [role="button"], #app span, #app div')) {
+    for (const el of document.querySelectorAll(
+      '[role="menu"] [role="menuitem"], [role="menu"] li, [role="menu"] button, [role="menu"] [role="button"], ' +
+      '[role="menuitem"], #app li, #app [role="button"], #app button, #app span, #app div'
+    )) {
+      if (el.closest('#pane-side') || el.closest('#main [data-id]')) continue;
       const t = ownText(el);
-      if (t && t.length < 40 && re.test(t) && visible(el)) return center(el);
+      if (t && t.length < 40 && re.test(t) && visible(el)) {
+        return center(el.closest('[role="menuitem"], li, button, [role="button"]') || el);
+      }
     }
     return null;
   }
   // What is on the right side of the screen (for the debug file).
   function dumpRight() {
     const texts = new Set(), icons = new Set(), labels = new Set();
+    const minX = paneRightX() - 8;
     for (const el of document.querySelectorAll('#app *')) {
-      if (!visible(el) || !onRight(el)) continue;
+      if (!visible(el) || el.closest('#pane-side')) continue;
+      const r = rectOf(el);
+      if ((r.left + r.width / 2) < minX) continue;
       const t = ownText(el);
       if (t && t.length < 80) texts.add(t);
       const di = el.getAttribute('data-icon'); if (di) icons.add(di);
@@ -807,8 +967,8 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
   function galleryRoot() {
     const t = leafText(/^docs$/i, true) || leafText(/^media$/i, true);
     let n = t;
-    while (n && n !== document.body) {
-      if (rectOf(n).height >= innerHeight * 0.6) return n;
+    while (n && n !== document.body && n.id !== 'app') {
+      if (rectOf(n).height >= innerHeight * 0.55) return n;
       n = n.parentElement;
     }
     return null;
@@ -824,29 +984,47 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
     }
     return best;
   }
-  const isChecked = (el) => !!el.querySelector('[aria-checked="true"], input[type="checkbox"]:checked');
+  const isChecked = (el) => !!(el && (hasCheckedAttr(el) || [...el.querySelectorAll(CHECKBOX)].some(hasCheckedAttr)));
 
-  // Fully visible media tiles ('media') or document rows ('docs').
+  function checkboxIn(left, top, w, h) {
+    for (const el of document.querySelectorAll(CHECKBOX)) {
+      if (!visible(el) || el.closest('#pane-side') || el.closest('#main')) continue;
+      const c = center(el);
+      if (c.x >= left - 6 && c.x <= left + w + 6 && c.y >= top - 6 && c.y <= top + h + 6) {
+        return { x: c.x, y: c.y, checked: hasCheckedAttr(el) };
+      }
+    }
+    return null;
+  }
+
+  // Visible media tiles ('media') or document rows ('docs').
   function items(kind) {
     const root = galleryRoot();
     if (!root) return null;
     const sc = scroller(root);
+    const drawerRect = rectOf(root);
     const area = rectOf(sc || root);
-    const tabEl = leafText(/^media$/i, true);
-    const minTop = Math.max(area.top, tabEl ? rectOf(tabEl).bottom + 4 : area.top);
+    const tabEl = leafText(/^docs$/i, true) || leafText(/^media$/i, true);
+    const tabRow = tabEl ? (tabEl.closest('[role="tablist"]') || tabEl) : null;
+    const minTop = Math.max(area.top, tabRow ? rectOf(tabRow).bottom + 4 : area.top);
+    const maxBottom = area.bottom - 2;
     const scrollTop = sc ? sc.scrollTop : 0;
     const cands = [];
     for (const el of (sc || root).querySelectorAll('div, button, a, li')) {
       const r = rectOf(el);
       if (r.width < 40 || r.height < 30) continue;
-      if (r.top < minTop - 2 || r.bottom > area.bottom + 2) continue;
+      const visTop = Math.max(r.top, minTop);
+      const visBot = Math.min(r.bottom, maxBottom);
+      const visH = visBot - visTop;
+      if (visH < 26) continue;
       if (kind === 'media') {
         const big = Math.max(r.width, r.height);
         if (big > 420 || Math.abs(r.width - r.height) > 0.2 * big) continue;
+        if (r.top < minTop - 16 || r.bottom > maxBottom + 16) continue;
         if (!el.querySelector('img, video, canvas, [style*="background-image"]') &&
             !/url\(/.test(el.style.backgroundImage || '')) continue;
       } else {
-        if (r.width < area.width * 0.6 || r.height < 36 || r.height > 240) continue;
+        if (r.width < area.width * 0.55 || r.height < 36 || r.height > 240) continue;
         if (!(el.innerText || '').trim()) continue;
         if (!el.querySelector('[data-icon], img, ' + CHECKBOX)) continue;
       }
@@ -855,26 +1033,23 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
     const outer = cands.filter((el) => !cands.some((o) => o !== el && o.contains(el)));
     return outer.map((el) => {
       const r = rectOf(el);
+      const visTop = Math.max(r.top, minTop + 4);
+      const visBot = Math.min(r.bottom, maxBottom - 4);
+      const visY = visBot > visTop ? (visTop + visBot) / 2 : (r.top + r.height / 2);
       const top = Math.round((r.top - area.top + scrollTop) / 12);
+      const cb = kind === 'docs'
+        ? checkboxIn(drawerRect.left - 8, visTop - 8, drawerRect.width + 16, Math.max(r.height, visBot - visTop) + 16)
+        : checkboxIn(r.left, r.top, r.width, r.height);
       return {
         // position inside the list: stable while scrolling (rows are recycled)
         key: kind === 'media' ? top + ':' + Math.round((r.left - area.left) / 12) : 'r' + top,
-        x: r.left + r.width / 2, y: r.top + r.height / 2,
+        x: r.left + r.width / 2, y: r.top + r.height / 2, visY,
         left: r.left, top: r.top, w: r.width, h: r.height,
-        checked: isChecked(el),
+        areaLeft: drawerRect.left, areaWidth: drawerRect.width,
+        cb,
+        checked: isChecked(el) || !!(cb && cb.checked),
       };
     }).sort((a, b) => a.top - b.top || a.left - b.left);
-  }
-
-  function checkboxIn(left, top, w, h) {
-    for (const el of document.querySelectorAll(CHECKBOX)) {
-      if (!visible(el)) continue;
-      const c = center(el);
-      if (c.x >= left - 4 && c.x <= left + w + 4 && c.y >= top - 4 && c.y <= top + h + 4) {
-        return { x: c.x, y: c.y, checked: el.getAttribute('aria-checked') === 'true' || el.checked === true };
-      }
-    }
-    return null;
   }
 
   function scroll(mode) {
@@ -890,40 +1065,108 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
     };
   }
 
-  // Download icon in the selection bar at the top of the media panel.
-  function downloadButton() {
-    const near = (e) => visible(e) && onRight(e) && rectOf(e).top < 160;
-    let el = [...document.querySelectorAll('[data-icon*="download" i]')].find(near);
-    if (!el) {
-      el = [...document.querySelectorAll('[aria-label], [title]')].find((e) => near(e) &&
-        /download/i.test(e.getAttribute('aria-label') || e.getAttribute('title') || ''));
+  function selectionToolbar() {
+    const sel = leafText(/^\d+\s+selected$/i, true);
+    const cancel = [...document.querySelectorAll('#app [aria-label="Cancel selection"], #app [title="Cancel selection"]')]
+      .find((e) => visible(e) && onRight(e) && rectOf(e).top < 140);
+    const anchor = cancel || (sel && rectOf(sel).top < 140 ? sel : null);
+    if (!anchor) return null;
+    let n = anchor;
+    for (let i = 0; i < 5 && n && n !== document.body; i++) {
+      const r = rectOf(n);
+      if (r.height >= 30 && r.height <= 110 && r.width >= 180 && r.top < 130) {
+        if (cancel || n.querySelector('[aria-label="Star"], [aria-label="Delete"], [aria-label="Forward messages"], [aria-label*="Download" i]')) {
+          return n;
+        }
+      }
+      n = n.parentElement;
     }
-    if (!el) return null;
-    return center(el.closest('button, [role="button"]') || el);
+    return null;
+  }
+
+  // Download icon in the selection toolbar at the top of the media panel
+  // (never inline media/doc icons lower in the list).
+  function downloadBtnEl() {
+    const bar = selectionToolbar();
+    if (bar) {
+      let el = [...bar.querySelectorAll('[aria-label*="download" i], [title*="download" i]')].find(visible);
+      if (!el) el = [...bar.querySelectorAll('[data-icon*="download" i]')].find(visible);
+      if (el) return el.closest('button, [role="button"]') || el;
+      const br = rectOf(bar);
+      const btns = [...bar.querySelectorAll('button, [role="button"]')]
+        .filter((b) => visible(b) && rectOf(b).left > br.left + br.width * 0.45);
+      if (btns.length) return btns[btns.length - 1];
+    }
+    const tabEl = leafText(/^(media|docs|links)$/i, true);
+    const maxTop = tabEl ? Math.min(110, rectOf(tabEl).top - 2) : 96;
+    const near = (e) => visible(e) && onRight(e) && rectOf(e).top < maxTop;
+    let el = [...document.querySelectorAll('[aria-label], [title]')].find((e) => near(e) &&
+      /download/i.test(e.getAttribute('aria-label') || e.getAttribute('title') || ''));
+    if (!el) el = [...document.querySelectorAll('[data-icon*="download" i]')].find(near);
+    return el ? (el.closest('button, [role="button"]') || el) : null;
+  }
+  function downloadButton() {
+    const el = downloadBtnEl();
+    return el ? center(el) : null;
+  }
+  function clickDownloadButton() {
+    const el = downloadBtnEl();
+    if (!el) return false;
+    el.click();
+    return true;
   }
 
   async function scrollChatTop(maxMs) {
-    const main = document.querySelector('#main');
-    if (!main) return { ok: false };
-    let sc = null, best = 0;
-    for (const el of main.querySelectorAll('div')) {
-      if (el.scrollHeight <= el.clientHeight + 20 || el.clientHeight < 150) continue;
-      const oy = getComputedStyle(el).overflowY;
-      if (oy !== 'auto' && oy !== 'scroll') continue;
-      if (el.clientHeight > best) { best = el.clientHeight; sc = el; }
+    const end = Date.now() + (maxMs || 25000);
+    const findChatScroller = () => {
+      const main = document.querySelector('#main');
+      if (!main) return null;
+      let sc = null, best = 0;
+      for (const el of main.querySelectorAll('div')) {
+        if (el.scrollHeight <= el.clientHeight + 20 || el.clientHeight < 150) continue;
+        const oy = getComputedStyle(el).overflowY;
+        if (oy !== 'auto' && oy !== 'scroll') continue;
+        if (el.clientHeight > best) { best = el.clientHeight; sc = el; }
+      }
+      return sc;
+    };
+    let sc = findChatScroller();
+    for (let i = 0; !sc && i < 6 && Date.now() < end; i++) {
+      await sleep(300);
+      sc = findChatScroller();
     }
     if (!sc) return { ok: true, scrolled: false };
-    const end = Date.now() + (maxMs || 20000);
-    let last = -1, stable = 0;
-    while (Date.now() < end && stable < 3) {
+
+    let last = -1, lastMsgs = -1, stable = 0;
+    while (Date.now() < end && stable < 4) {
+      sc = findChatScroller() || sc;
       sc.scrollTop = 0;
-      const older = leafText(/older messages/i, false);
-      if (older) (older.closest('button, [role="button"]') || older).click();
+      const main = document.querySelector('#main');
+      if (main) {
+        for (const el of main.querySelectorAll('button, [role="button"], span[role="button"]')) {
+          if (!visible(el)) continue;
+          const t = (el.textContent || '').trim();
+          if (/older messages|earlier messages|get older/i.test(t) && t.length < 90 && !el.closest('a[href]')) {
+            el.click();
+            break;
+          }
+        }
+      }
       await sleep(450);
-      if (sc.scrollHeight === last && sc.scrollTop <= 2) stable++;
-      else { stable = 0; last = sc.scrollHeight; }
+      const curMain = document.querySelector('#main');
+      const syncing = !!(curMain && (
+        [...curMain.querySelectorAll('[role="progressbar"]')].some(visible) ||
+        [...curMain.querySelectorAll('span, div, button')].some((el) => {
+          if (!visible(el) || el.closest('[data-id]')) return false;
+          const t = ownText(el);
+          return t && t.length < 90 && /syncing|downloading messages|loading.*messages|getting older/i.test(t);
+        })
+      ));
+      const msgCount = curMain ? curMain.querySelectorAll('[data-id]').length : 0;
+      if (!syncing && sc.scrollHeight === last && msgCount === lastMsgs && sc.scrollTop <= 2) stable++;
+      else { stable = 0; last = sc.scrollHeight; lastMsgs = msgCount; }
     }
-    return { ok: true, scrolled: true, reachedTop: stable >= 3 };
+    return { ok: true, scrolled: true, reachedTop: stable >= 4 };
   }
 
   // Opens the Archived drawer in the left sidebar (top or bottom of chat list)
@@ -1035,9 +1278,9 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
     return { ok: true, steps, count: lastCount };
   }
 
-  window.__fkui = {v:5, selectedCount, tab, mediaLinksDocs, clickMediaLinksDocs, infoOpen,
-                   galleryOpen, headerTargets, menuItem, dumpRight, galleryOnTop, items,
-                   checkboxIn, scroll, downloadButton, scrollChatTop, hydrateArchivedList };
+  window.__fkui = {v:6, selectedCount, tab, mediaLinksDocs, clickMediaLinksDocs, scrollInfoPanel,
+                   infoOpen, galleryOpen, headerTargets, menuItem, dumpRight, galleryOnTop, items,
+                   checkboxIn, scroll, downloadButton, clickDownloadButton, scrollChatTop, hydrateArchivedList };
   return true;
 }"""
 
@@ -1218,20 +1461,24 @@ def _processed_amazon_folders(base: Path) -> set[str]:
 
 # ── Order id extraction & matching (Flipkart) ───────────────────────
 
-# "OD" (OCR may read O as 0/Q/C/G/U, D as 0/O) + a run of digits / digit look-alikes.
-_OD_RE = re.compile(r"[O0QCGU]\s?[D0O]\s?[:#.\-]?\s?([0-9OQDILSBZ|]{14,26})", re.I)
-# Fallback when OCR drops "OD" but keeps "Order #439417318451424100"
-_ORDER_HASH_RE = re.compile(r"(?:order\s*(?:id|no|#)?|#|id)\s*[:#.\-]?\s*([0-9OQDILSBZ|]{16,24})", re.I)
+# "OD" (OCR may read O as 0/Q/C/G/U, D as 0/O/B/P/R) + a run of digits / digit look-alikes.
+_OD_RE = re.compile(r"[O0QCGU]\s*[D0OBP]\s*[:#.\-]?\s*([0-9OQDILSBZG!|]{14,26})", re.I)
+# Fallback when OCR drops "OD" but keeps "Order #439417318451424100" / "Order ID: ..."
+_ORDER_HASH_RE = re.compile(r"(?:order\s*(?:id|no|num|number|#)?|#|id)\s*[:#.\-]?\s*([0-9OQDILSBZG!|]{11,24})", re.I)
 # Bare 17-22 digit-like run in OCR text (matched ONLY against known orders in Flipkart_Orders_Report.txt)
-_OCR_BARE_RUN_RE = re.compile(r"(?<![0-9A-Z])([0-9OQDILSBZ|]{17,22})(?![0-9A-Z])", re.I)
-_TEXT_OD_RE = re.compile(r"(?<![A-Z0-9])OD\s?[:#.\-]?\s?(\d{14,24})", re.I)
+_OCR_BARE_RUN_RE = re.compile(r"(?<![0-9A-Z])([0-9OQDILSBZG!|]{17,22})(?![0-9A-Z])", re.I)
+# Cropped partial 11-16 digit run (matched STRICTLY as a unique substring of known Flipkart_Orders_Report.txt IDs)
+_CROPPED_DIGIT_RUN_RE = re.compile(r"(?<!\d)(\d{11,17})(?!\d)")
+_TEXT_OD_RE = re.compile(r"(?<![A-Z0-9])(?:OD|0D)\s*[:#.\-]?\s*([0-9O]{14,24})", re.I)
 _BARE18_RE = re.compile(r"(?<!\d)(\d{18})(?!\d)")
-_DIGIT_GAP_RE = re.compile(r"(?<=\d)[ \-](?=\d)")
-_CONFUSABLES = str.maketrans({"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1",
-                              "|": "1", "S": "5", "B": "8", "Z": "2"})
+_DIGIT_GAP_RE = re.compile(r"(?<=\d)[ \-\t\n.,]+(?=[0-9OQDILSBZG!|])|(?<=[0-9OQDILSBZG!|])[ \-\t\n.,]+(?=\d)", re.I)
+_CONFUSABLES = str.maketrans({
+    "O": "0", "Q": "0", "D": "0", "I": "1", "L": "1",
+    "|": "1", "!": "1", "S": "5", "B": "8", "Z": "2", "G": "6",
+})
 
 
-def _edit_distance(a: str, b: str, cap: int = 3) -> int:
+def _edit_distance(a: str, b: str, cap: int = 4) -> int:
     """Levenshtein distance, early-exiting once it exceeds `cap`."""
     if abs(len(a) - len(b)) > cap:
         return cap + 1
@@ -1246,39 +1493,51 @@ def _edit_distance(a: str, b: str, cap: int = 3) -> int:
     return prev[-1]
 
 
+def _normalize_ocr_digit_text(text: str) -> str:
+    return _DIGIT_GAP_RE.sub("", text or "")
+
+
 def _od_digit_runs(text: str) -> list[str]:
     """Digit strings that follow an 'OD' marker (OCR look-alikes normalised)."""
-    text = _DIGIT_GAP_RE.sub("", text or "")
-    return [m.group(1).upper().translate(_CONFUSABLES) for m in _OD_RE.finditer(text)]
+    text = _normalize_ocr_digit_text(text)
+    out = []
+    for m in _OD_RE.finditer(text):
+        raw = m.group(1)
+        if sum(ch.isdigit() for ch in raw) >= 11:
+            out.append(raw.upper().translate(_CONFUSABLES))
+    return out
 
 
 def _order_hash_digit_runs(text: str) -> list[str]:
     """Digit strings following 'Order #' / '#' when OCR dropped the 'OD' prefix."""
-    text = _DIGIT_GAP_RE.sub("", text or "")
+    text = _normalize_ocr_digit_text(text)
     out = []
     for m in _ORDER_HASH_RE.finditer(text):
-        run = m.group(1).upper().translate(_CONFUSABLES)
-        if run.isdigit() and len(run) >= 16:
+        raw = m.group(1)
+        if sum(ch.isdigit() for ch in raw) < 9:
+            continue
+        run = raw.upper().translate(_CONFUSABLES)
+        if run.isdigit() and len(run) >= 11:
             out.append(run)
     return out
 
 
 def _ocr_bare_digit_runs(text: str) -> list[str]:
     """Bare 17-22 digit runs from OCR lines (used strictly for known-order matching)."""
-    text = _DIGIT_GAP_RE.sub("", text or "")
+    text = _normalize_ocr_digit_text(text)
     out = []
     for m in _OCR_BARE_RUN_RE.finditer(text):
         raw = m.group(1)
         # Require mostly real digits so words are never confused for order IDs
-        if sum(ch.isdigit() for ch in raw) >= 13:
+        if sum(ch.isdigit() for ch in raw) >= 12:
             out.append(raw.upper().translate(_CONFUSABLES))
     return out
 
 
 def _text_od_digit_runs(text: str) -> list[str]:
-    """Digit strings starting with 'OD' in typed chat text (no OCR confusables)."""
-    text = _DIGIT_GAP_RE.sub("", text or "")
-    return [m.group(1) for m in _TEXT_OD_RE.finditer(text)]
+    """Digit strings starting with 'OD' (or typo '0D') in typed chat text."""
+    text = _normalize_ocr_digit_text(text)
+    return [m.group(1).upper().replace("O", "0") for m in _TEXT_OD_RE.finditer(text)]
 
 
 _SHIPPED_RE = re.compile(r"\bshipped\b", re.I)
@@ -1404,16 +1663,23 @@ class OrderIndex:
             for v in variants:
                 if not 17 <= len(v) <= 19:
                     continue
-                dists = sorted((_edit_distance(v, r, cap=5), r) for r in self.by_digits)
+                dists = sorted((_edit_distance(v, r, cap=7), r) for r in self.by_digits)
                 if not dists:
                     continue
                 d0, ref = dists[0]
                 d1 = dists[1][0] if len(dists) > 1 else 99
-                if d0 <= 2 and d1 >= d0 + 3:
+                if d0 <= 3 and d1 >= d0 + 4:
                     if best is None or d0 < best[0]:
                         best = (d0, d1, ref)
             if best is not None:
                 return "fuzzy", best[2]
+
+            # Cropped/partial ID fallback: 11-17 digit run matching a single unique order in report
+            for v in variants:
+                if 11 <= len(v) <= 17 and v.isdigit():
+                    subs = [ref for ref in self.by_digits if v in ref]
+                    if len(subs) == 1:
+                        return "fuzzy", subs[0]
 
         for v in variants:
             if len(v) == 18:
@@ -1512,12 +1778,32 @@ class OrderIdFinder:
         if not hits:
             try_runs(_order_hash_digit_runs(joined))
 
-        # 3. Bare 17-22 digit runs matched strictly against known Flipkart_Orders_Report.txtorders
+        # 3. Bare 17-22 digit runs matched strictly against known Flipkart_Orders_Report.txt orders
         if not hits:
             for line in lines:
                 try_runs(_ocr_bare_digit_runs(line), known_only=True)
         if not hits:
             try_runs(_ocr_bare_digit_runs(joined), known_only=True)
+
+        # 4. Joined adjacent line pairs & cropped 11-17 digit runs when order context is visible
+        if not hits:
+            for idx in range(len(lines) - 1):
+                pair = lines[idx] + " " + lines[idx + 1]
+                try_runs(_od_digit_runs(pair))
+                if not hits:
+                    try_runs(_order_hash_digit_runs(pair))
+        if not hits:
+            has_fk_context = bool(re.search(
+                r"(?:flipkart|order\s*(?:id|no|details)|delivery|shipped|confirmed|item)",
+                joined,
+                re.I,
+            ))
+            if has_fk_context:
+                norm_joined = _normalize_ocr_digit_text(joined)
+                try_runs(
+                    [m.group(1) for m in _CROPPED_DIGIT_RUN_RE.finditer(norm_joined)],
+                    known_only=True,
+                )
 
         return hits
 
@@ -1650,13 +1936,21 @@ def _ocr_pil(img, rescue: bool = False) -> tuple[list[str], str]:
     enhanced = enhanced.filter(ImageFilter.UnsharpMask(radius=1.5, percent=180, threshold=2))
 
     # Try contrast-boosted grayscale first (best for Flipkart light-gray text),
-    # then full-res RGB, then inverted grayscale (for Dark Mode screenshots).
-    variants = [
-        enhanced.convert("RGB"),
-        img,
+    # then full-res RGB, then inverted grayscale (for Dark Mode screenshots),
+    # and finally rotated orientations in case customer photographed another screen sideways.
+    inv_enhanced = (
         ImageOps.autocontrast(ImageOps.invert(gray), cutoff=2)
         .filter(ImageFilter.UnsharpMask(radius=1.5, percent=180, threshold=2))
-        .convert("RGB"),
+        .convert("RGB")
+    )
+    enh_rgb = enhanced.convert("RGB")
+    variants = [
+        enh_rgb,
+        img,
+        inv_enhanced,
+        enh_rgb.rotate(-90, expand=True),
+        enh_rgb.rotate(90, expand=True),
+        enh_rgb.rotate(180, expand=True),
     ]
 
     all_lines: list[str] = []
@@ -1713,6 +2007,298 @@ def _ocr_file(path: str, mime: str, rescue: bool = False) -> tuple[list[str], st
         if getattr(img, "is_animated", False):
             img.seek(0)
         return _ocr_pil(img, rescue=rescue)
+
+
+_AI_ORDER_KEYWORDS_RE = re.compile(
+    r"(?:flipkart|order\s*(?:id|no|details)?|delivery|shipped|confirmed|tracking|seller|invoice|supercoin|total|paid|upi|cash|qty|items?)",
+    re.I,
+)
+
+
+def _score_ai_candidate(f: dict, lines: list[str], idx_in_chat: int, total_files: int) -> tuple[int, int]:
+    """Score downloaded chat files by likelihood of being a Flipkart order screenshot."""
+    score = 0
+    if not f.get("own"):
+        score += 25
+    joined = " ".join(lines or [])
+    kw_hits = len(set(m.group(0).lower() for m in _AI_ORDER_KEYWORDS_RE.finditer(joined)))
+    score += min(160, kw_hits * 45)
+    if re.search(r"\d{6,}", _normalize_ocr_digit_text(joined)):
+        score += 55
+    if len(lines or []) >= 6:
+        score += 25
+    elif len(lines or []) >= 2:
+        score += 10
+
+    path = Path(f["path"])
+    mime = (f.get("mime") or "").lower()
+    if mime == "application/pdf" or path.suffix.lower() == ".pdf":
+        score += 80
+    else:
+        if path.suffix.lower() == ".png":
+            score += 25
+        try:
+            fsize = path.stat().st_size
+            if fsize <= 380 * 1024:
+                score += 20
+        except OSError:
+            pass
+        try:
+            from PIL import Image
+            with Image.open(path) as im:
+                w, h = im.size
+                if w > 0 and h > 0:
+                    ratio = h / w
+                    if ratio >= 1.55 or (w / h) >= 1.70:
+                        score += 35
+        except Exception:
+            pass
+
+    # Customers almost always send the order screenshot at the very start or end of the chat
+    if idx_in_chat < 2 or idx_in_chat >= max(0, total_files - 2):
+        score += 15
+    return (score, -idx_in_chat)
+
+
+def _encode_file_for_gemini(path: Path, mime: str, max_side: int = 1280) -> bytes | None:
+    """Render first PDF page or resize image cleanly to JPEG bytes for Gemini Vision."""
+    try:
+        from PIL import Image, ImageOps
+
+        if mime == "application/pdf" or path.suffix.lower() == ".pdf":
+            import fitz
+            with fitz.open(str(path)) as doc:
+                if len(doc) == 0:
+                    return None
+                pix = doc[0].get_pixmap(matrix=fitz.Matrix(2, 2))
+                img = Image.open(io.BytesIO(pix.tobytes("png")))
+        else:
+            try:
+                import pillow_heif  # noqa: F401
+                pillow_heif.register_heif_opener()
+            except Exception:
+                pass
+            with Image.open(str(path)) as raw:
+                if getattr(raw, "is_animated", False):
+                    raw.seek(0)
+                img = ImageOps.exif_transpose(raw).convert("RGB")
+        w, h = img.size
+        if max(w, h) > max_side and max(w, h) > 0:
+            scale = max_side / max(w, h)
+            img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.LANCZOS)
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=86)
+        return buf.getvalue()
+    except Exception as exc:
+        log.debug("Could not encode %s for AI Vision: %s", path.name, exc)
+        return None
+
+
+def _call_gemini_order_vision(
+    api_key: str,
+    model: str,
+    batch_items: list[tuple[dict, bytes]],
+    chat_texts: list[dict],
+) -> dict[str, Any]:
+    """Call Gemini Vision API cleanly with fallback models and return parsed JSON."""
+    import base64
+    import urllib.error
+    import urllib.request
+
+    text_lines = []
+    for t in chat_texts:
+        txt = (t.get("text") or "").strip()
+        if txt:
+            who = "Seller" if t.get("fromMe") else "Customer"
+            text_lines.append(f"[{who}] {txt[:300]}")
+    chat_ctx = "\n".join(text_lines[-20:]) or "(no typed messages)"
+
+    prompt = (
+        "You are inspecting a customer WhatsApp chat for a Flipkart order.\n"
+        "OCR already missed the Flipkart Order ID in this chat (the screenshot may be blurry, "
+        "cropped, dark mode, low-contrast, rotated sideways/upside-down, or typed weirdly in chat).\n\n"
+        f"CHAT TEXT MESSAGES:\n{chat_ctx}\n\n"
+        f"ATTACHED IMAGES: {len(batch_items)} candidate image(s) indexed 0 to {len(batch_items) - 1} in order.\n"
+        "Carefully inspect EVERY image (even if rotated/cropped/dim) and the chat text for Flipkart Order IDs "
+        "(usually starting with 'OD' followed by ~18 digits, e.g. OD339444283556276100 or OD4394..., "
+        "or an 18-digit order number without OD).\n"
+        "Do NOT invent or guess digits you cannot actually see.\n\n"
+        "Return ONLY valid JSON matching:\n"
+        '{"orders": [{"image_index": 0, "order_id": "OD...", "shipped_date": ""}], '
+        '"text_order_ids": ["OD..."]}\n'
+        "Use empty arrays if none are found."
+    )
+
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    for idx, (f, jpg_bytes) in enumerate(batch_items):
+        parts.append({"text": f"[Image index {idx}: {f['name']}]"})
+        parts.append({
+            "inlineData": {
+                "mimeType": "image/jpeg",
+                "data": base64.b64encode(jpg_bytes).decode("ascii"),
+            }
+        })
+
+    models_to_try = [model] + [
+        m for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite-preview", "gemini-flash-latest") if m != model
+    ]
+    payload = json.dumps({
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600, "responseMimeType": "application/json"},
+    }).encode("utf-8")
+
+    last_err = ""
+    for i, m_name in enumerate(models_to_try):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={api_key}"
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=28) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            try:
+                import copilot_ai as _cp_ai
+                tok = _cp_ai.record_gemini_usage(raw.get("usageMetadata"), source="whatsapp_vision", model=m_name, api_key=api_key)
+                log.info("WhatsApp AI Vision (%s) used %d token(s) (in=%d out=%d)",
+                         m_name, tok.get("total_tokens", 0), tok.get("prompt_tokens", 0), tok.get("output_tokens", 0))
+            except Exception as tok_exc:
+                log.warning("Could not record WhatsApp AI Vision token usage: %s", tok_exc)
+            txt_parts = ((raw.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+            raw_txt = "".join(str(p.get("text") or "") for p in txt_parts).strip()
+            raw_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_txt, flags=re.I | re.S).strip()
+            m_obj = re.search(r"\{.*\}", raw_txt, flags=re.S)
+            return json.loads(m_obj.group(0) if m_obj else raw_txt)
+        except urllib.error.HTTPError as he:
+            last_err = f"HTTP {he.code}"
+            if he.code in (404, 429, 500, 503) and i + 1 < len(models_to_try):
+                time.sleep(0.4)
+                continue
+            raise RuntimeError(last_err)
+        except Exception as exc:
+            last_err = str(exc)
+            if i + 1 < len(models_to_try):
+                time.sleep(0.4)
+                continue
+            raise RuntimeError(last_err)
+    return {"orders": [], "text_order_ids": []}
+
+
+def _ai_find_order_ids_fallback(
+    files: list[dict],
+    scan_texts: list[dict],
+    finder: OrderIdFinder,
+    ocr_text_by_path: dict[str, list[str]],
+    order_shots: set,
+    shipped_by_id: dict[str, str],
+    phone: str = "",
+) -> tuple[bool, bool, str]:
+    """AI Vision + text fallback when OCR found 0 order IDs.
+
+    Returns (found_any, matched_report, model_or_note).
+    """
+    try:
+        import copilot_ai
+        cfg = copilot_ai.get_config()
+        api_key = (cfg.get("gemini_api_key") or "").strip()
+        model = copilot_ai._normalize_gemini_model(cfg.get("gemini_model") or "gemini-3.5-flash-lite")
+    except Exception:
+        return False, False, ""
+
+    if not api_key:
+        return False, False, ""
+
+    candidates = [f for f in files if _is_ocr_file(f)]
+    if not candidates and not scan_texts:
+        return False, False, ""
+
+    scored = sorted(
+        [(f, _score_ai_candidate(f, ocr_text_by_path.get(str(f["path"]), []), idx, len(candidates)))
+         for idx, f in enumerate(candidates)],
+        key=lambda pair: pair[1],
+        reverse=True,
+    )
+    ranked_files = [f for f, _ in scored][:12]
+
+    found_any = False
+    matched_report = False
+
+    def _register_ai_candidate(oid_raw: str, source_label: str, img_path: Path | None, shipped_str: str) -> None:
+        nonlocal found_any, matched_report
+        norm = _normalize_ocr_digit_text(str(oid_raw or ""))
+        runs = _od_digit_runs(norm) or _order_hash_digit_runs(norm) or _ocr_bare_digit_runs(norm)
+        if not runs:
+            digits_only = re.sub(r"\D", "", norm)
+            if 11 <= len(digits_only) <= 24:
+                runs = [digits_only]
+        for run in runs:
+            res = finder.index.match(run, fuzzy=True)
+            if not res:
+                continue
+            digits = finder._add(res, source_label)
+            if not digits:
+                continue
+            found_any = True
+            if res[0] != "unknown":
+                matched_report = True
+            if img_path is not None:
+                order_shots.add(img_path)
+            if shipped_str:
+                shipped_by_id.setdefault(digits, shipped_str.strip())
+
+    # Send up to 2 compact batches of 6 images; stop immediately after Batch 1 if matched in report!
+    batches: list[list[dict]] = []
+    if ranked_files:
+        for start in range(0, len(ranked_files), 6):
+            batches.append(ranked_files[start:start + 6])
+    else:
+        batches.append([])
+
+    log.info("%s: OCR found 0 order IDs — running Gemini AI fallback (%d candidate image(s))",
+             phone, len(ranked_files))
+
+    for bi, batch in enumerate(batches):
+        encoded: list[tuple[dict, bytes]] = []
+        for f in batch:
+            jb = _encode_file_for_gemini(Path(f["path"]), f.get("mime") or "")
+            if jb:
+                encoded.append((f, jb))
+        if not encoded and (scan_texts == [] or bi > 0):
+            continue
+        try:
+            ai_res = _call_gemini_order_vision(api_key, model, encoded, scan_texts)
+        except Exception as exc:
+            log.warning("%s: Gemini AI fallback failed on batch %d: %s", phone, bi + 1, exc)
+            break
+
+        for item in (ai_res.get("orders") or []):
+            if not isinstance(item, dict):
+                continue
+            oid_str = str(item.get("order_id") or "").strip()
+            if not oid_str:
+                continue
+            idx_val = item.get("image_index")
+            matched_file = None
+            try:
+                if idx_val is not None and 0 <= int(idx_val) < len(encoded):
+                    matched_file = encoded[int(idx_val)][0]
+            except (TypeError, ValueError):
+                matched_file = None
+            src_lbl = f"{matched_file['name']} [AI Vision]" if matched_file else "AI Vision"
+            _register_ai_candidate(
+                oid_str,
+                src_lbl,
+                matched_file["path"] if matched_file else None,
+                str(item.get("shipped_date") or ""),
+            )
+
+        for t_oid in (ai_res.get("text_order_ids") or []):
+            if t_oid:
+                _register_ai_candidate(str(t_oid), "chat text [AI]", None, "")
+
+        if matched_report:
+            break
+
+    return found_any, matched_report, model
 
 
 def _get_ocr_pool() -> ThreadPoolExecutor:
@@ -2229,7 +2815,7 @@ def _ensure_helper(browser, page, q, task_id, label: str = "",
     if not force_reset:
         try:
             if not page.is_closed() and page.evaluate(
-                    "() => !!(window.__fkwa && window.__fkwa.v === 8 && window.WPP && window.WPP.isReady)"):
+                    "() => !!(window.__fkwa && window.__fkwa.v === 9 && window.WPP && window.WPP.isReady)"):
                 return page
         except Exception as exc:
             if _is_crashed_error(exc):
@@ -2241,9 +2827,9 @@ def _ensure_helper(browser, page, q, task_id, label: str = "",
     return page if st is not None else None
 
 
-def _wait_chat_list_stable(page, task_id, max_wait: float = 25.0) -> int:
-    """WhatsApp keeps processing offline messages right after start-up;
-    wait until the archived chat count stops changing."""
+def _wait_chat_list_stable(page, task_id, max_wait: float = 35.0) -> int:
+    """WhatsApp keeps processing offline/phone messages right after start-up;
+    wait until the archived chat count stabilizes and sidebar sync finishes."""
     deadline = time.time() + max_wait
     last, stable = -1, 0
     while time.time() < deadline and not _is_stopped(task_id):
@@ -2251,7 +2837,14 @@ def _wait_chat_list_stable(page, task_id, max_wait: float = 25.0) -> int:
             n = page.evaluate("() => window.__fkwa.archivedCount()")
         except Exception:
             n = -1
-        stable = stable + 1 if n == last and n >= 0 else 0
+        try:
+            syncing = bool(page.evaluate(
+                "() => [...document.querySelectorAll('#pane-side [role=\"progressbar\"], header [role=\"progressbar\"]')]"
+                ".some((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })"
+            ))
+        except Exception:
+            syncing = False
+        stable = stable + 1 if (n == last and n >= 0 and not syncing) else 0
         if stable >= 2:
             return n
         last = n
@@ -2281,12 +2874,16 @@ def _ui_wait(page, ms: int) -> None:
 
 
 def _open_contact_info(page) -> bool:
-    """Open 'Contact info' like by hand: click the name / number in the chat
-    header; if that does not work the profile picture, then ⋮ → Contact info."""
+    """Open 'Contact info' like by hand: click the header contact button /
+    name / profile picture, then ⋮ → Contact info."""
     is_open = "() => window.__fkui.infoOpen() || window.__fkui.galleryOpen()"
     if page.evaluate(is_open):
         return True
-    for how in ("title", "avatar", "left", "menu"):
+    for _ in range(8):
+        if page.evaluate("() => !!window.__fkui.headerTargets()"):
+            break
+        _ui_wait(page, 250)
+    for how in ("contactBtn", "title", "avatar", "left", "menu"):
         try:
             pts = page.evaluate("() => window.__fkui.headerTargets()")
         except Exception:
@@ -2296,10 +2893,12 @@ def _open_contact_info(page) -> bool:
         page.mouse.click(pts[how]["x"], pts[how]["y"])
         if how == "menu":
             item = None
-            for _ in range(8):
+            for _ in range(10):
                 _ui_wait(page, 200)
-                item = page.evaluate("(s) => window.__fkui.menuItem(new RegExp(s, 'i'))",
-                                     r"^(contact|business) info$")
+                item = page.evaluate(
+                    "(s) => window.__fkui.menuItem(new RegExp(s, 'i'))",
+                    r"^(contact|business|group)\s+info$|^view\s+(contact|business|group)$",
+                )
                 if item:
                     break
             if not item:
@@ -2314,13 +2913,28 @@ def _open_contact_info(page) -> bool:
     return False
 
 
+def _find_media_links_docs(page) -> dict | None:
+    """Find 'Media, links and docs' in Contact Info, scrolling down if long
+    business descriptions/catalogs push it below the fold."""
+    for _ in range(6):
+        pos = page.evaluate("() => window.__fkui.mediaLinksDocs()")
+        if pos:
+            return pos
+        _ui_wait(page, 220)
+    for _ in range(5):
+        st = page.evaluate("() => window.__fkui.scrollInfoPanel(340)")
+        _ui_wait(page, 250)
+        pos = page.evaluate("() => window.__fkui.mediaLinksDocs()")
+        if pos:
+            return pos
+        if st and st.get("atBottom"):
+            break
+    return None
+
+
 def _read_panel_count(page) -> int | None:
     """The number next to 'Media, links and docs' in the open contact info."""
-    for _ in range(6):            # the row can appear a moment after the drawer
-        if page.evaluate("() => !!window.__fkui.mediaLinksDocs()"):
-            break
-        _ui_wait(page, 250)
-    else:
+    if not _find_media_links_docs(page):
         return None
     value = prev = None
     deadline = time.time() + PANEL_COUNT_TIMEOUT_SEC
@@ -2375,21 +2989,21 @@ def _ui_open_gallery(page) -> str:
             continue
         if not _open_contact_info(page):
             return "contact info did not open when clicking the chat header"
-        pos = None
-        for _ in range(10):
-            pos = page.evaluate("() => window.__fkui.mediaLinksDocs()")
-            if pos:
-                break
-            _ui_wait(page, 250)
+        pos = _find_media_links_docs(page)
         if not pos:
             return "no 'Media, links and docs' row in contact info"
-        _ui_wait(page, 300)                    # let drawer animation & scroll settle
+        _ui_wait(page, 250)                    # let drawer animation & scroll settle
         if attempt == 0:
             pos = page.evaluate("() => window.__fkui.mediaLinksDocs()") or pos
             page.mouse.click(pos["x"], pos["y"])
         else:
             # Fallback: direct DOM click bypasses sticky headers / overlays
             page.evaluate("() => window.__fkui.clickMediaLinksDocs()")
+            if attempt >= 2:
+                _ui_wait(page, 180)
+                pos = page.evaluate("() => window.__fkui.mediaLinksDocs()")
+                if pos:
+                    page.mouse.click(pos["x"], pos["y"])
         for _ in range(20):
             _ui_wait(page, 250)
             if page.evaluate("() => window.__fkui.galleryOpen() && window.__fkui.galleryOnTop()"):
@@ -2408,71 +3022,129 @@ def _ui_click_tab(page, name: str) -> bool:
     return True
 
 
+def _context_select(page, x: float, y: float, before: int) -> bool:
+    """Right-click an item and click 'Select' in the context menu as fallback."""
+    page.mouse.click(x, y, button="right")
+    item = None
+    for _ in range(6):
+        _ui_wait(page, 120)
+        item = page.evaluate(
+            "(s) => window.__fkui.menuItem(new RegExp(s, 'i'))",
+            r"^(select(\s+messages?)?|choose)$",
+        )
+        if item:
+            break
+    if not item:
+        page.keyboard.press("Escape")
+        _ui_wait(page, 150)
+        return False
+    page.mouse.click(item["x"], item["y"])
+    after = _ui_wait_count(page, before, timeout_ms=900)
+    return after > before
+
+
 def _ui_toggle(page, kind: str, it: dict) -> str:
     """Tick one tile / document row.  Returns an error text or ''."""
     before = _ui_selected(page)
+    click_y = it.get("visY", it["y"])
 
-    # Fast path: once selection mode is already active, clicking the tile/row
-    # directly toggles it without needing hover + checkbox DOM polling.
-    if before > 0:
-        page.mouse.click(it["x"], it["y"])
+    def recover_overlay() -> str:
+        if page.evaluate("() => window.__fkui.galleryOnTop()"):
+            return ""
+        page.keyboard.press("Escape")           # photo / document viewer opened
+        _ui_wait(page, 400)
+        if not page.evaluate("() => window.__fkui.galleryOnTop()"):
+            return "the media panel was closed by a click"
+        if before > 0 and _ui_selected(page) != before:
+            return "the selection was lost"
+        return ""
+
+    # Fast path for media grid: once selection mode is already active, clicking a
+    # thumbnail toggles it directly without hover polling. (Never do this blindly on
+    # Docs rows, because clicking the doc bubble downloads the individual file instead
+    # of ticking the left checkbox!)
+    if kind == "media" and before > 0:
+        page.mouse.click(it["x"], click_y)
         after = _ui_wait_count(page, before, timeout_ms=700)
         if after == before + 1:
             return ""
         if after == before - 1:                 # already ticked — restore tick
-            page.mouse.click(it["x"], it["y"])
+            page.mouse.click(it["x"], click_y)
             _ui_wait_count(page, after, timeout_ms=700)
             return ""
-        if not page.evaluate("() => window.__fkui.galleryOnTop()"):
-            page.keyboard.press("Escape")       # photo / document viewer opened
-            _ui_wait(page, 400)
-            if not page.evaluate("() => window.__fkui.galleryOnTop()"):
-                return "the media panel was closed by a click"
-            if _ui_selected(page) != before:
-                return "the selection was lost"
+        err = recover_overlay()
+        if err:
+            return err
 
-    # Initial selection (before == 0) or fallback if direct click did not toggle
-    page.mouse.move(it["x"], it["y"])           # the tick box appears on hover
-    cb = None
-    polls = 6 if before == 0 else 3
-    for _ in range(polls):
-        _ui_wait(page, 85)
-        cb = page.evaluate("(r) => window.__fkui.checkboxIn(r[0], r[1], r[2], r[3])",
-                           [it["left"], it["top"], it["w"], it["h"]])
-        if cb:
-            break
+    cb = it.get("cb") if kind == "docs" else None
     if cb and cb.get("checked"):
         return ""
+
+    if not cb:
+        # Hover the item so the tick box renders, then search for its checkbox
+        page.mouse.move(it["x"], click_y)
+        if kind == "docs":
+            box = [
+                it.get("areaLeft", it["left"]) - 8,
+                it["top"] - 6,
+                it.get("areaWidth", it["w"]) + 16,
+                it["h"] + 12,
+            ]
+        else:
+            box = [it["left"], it["top"], it["w"], it["h"]]
+        polls = 6 if before == 0 else 4
+        for _ in range(polls):
+            _ui_wait(page, 85)
+            cb = page.evaluate("(r) => window.__fkui.checkboxIn(r[0], r[1], r[2], r[3])", box)
+            if cb:
+                break
+        if cb and cb.get("checked"):
+            return ""
+
     spots = []
     if cb:
         spots.append((cb["x"], cb["y"]))
-    elif kind == "media" and before == 0:
-        spots.append((it["left"] + 16, it["top"] + 16))  # top-left tick box of a tile
-    if before > 0:
-        spots.append((it["x"], it["y"]))
+    elif kind == "media":
+        if before == 0:
+            spots.append((it["left"] + 16, it["top"] + 16))
+        else:
+            spots.append((it["x"], click_y))
+    else:
+        # Left margin checkbox gutter inside the Docs drawer
+        spots.append((it.get("areaLeft", it["left"]) + 24, click_y))
+
     for x, y in spots:
         page.mouse.click(x, y)
         after = _ui_wait_count(page, before)
         if after == before + 1:
             return ""
-        if after == before - 1:                 # it was ticked already - tick it again
+        if after == before - 1:                 # it was ticked already — restore tick
             page.mouse.click(x, y)
             _ui_wait_count(page, after)
             return ""
-        if not page.evaluate("() => window.__fkui.galleryOnTop()"):
-            page.keyboard.press("Escape")       # a photo / document viewer opened
-            _ui_wait(page, 400)
-            if not page.evaluate("() => window.__fkui.galleryOnTop()"):
-                return "the media panel was closed by a click"
-            if before > 0 and _ui_selected(page) != before:
-                return "the selection was lost"
+        err = recover_overlay()
+        if err:
+            return err
+
+    # Context-menu fallback (right-click -> Select)
+    if _context_select(page, it["x"], click_y, before):
+        return ""
     return "could not tick an item"
 
 
-def _ui_select_all(page, kind: str, ctx: dict, tab: str) -> tuple[int, str]:
+def _ui_select_all(page, kind: str, ctx: dict, tab: str,
+                   expected: int | None = None) -> tuple[int, str]:
     """Scroll through the tab from the top, ticking every item (manual way)."""
     page.evaluate("() => window.__fkui.scroll('top')")
     _ui_wait(page, 350)
+    if expected and expected > 0:
+        for _ in range(6):
+            its_init = page.evaluate("(k) => window.__fkui.items(k)", kind)
+            if its_init is None:
+                return -1, "the media panel was closed"
+            if its_init:
+                break
+            _ui_wait(page, 350)
     done: set[str] = set()
     at_bottom = False
     bottom_checks = 0
@@ -2508,7 +3180,8 @@ def _ui_select_all(page, kind: str, ctx: dict, tab: str) -> tuple[int, str]:
                 bottom_checks = 0
                 continue
             bottom_checks += 1
-            if bottom_checks >= 2:
+            needed = 3 if (expected and _ui_selected(page) < expected) else 2
+            if bottom_checks >= needed:
                 break
             continue
         bottom_checks = 0
@@ -2543,7 +3216,7 @@ def _extract_zip(zip_path: Path, dest: Path) -> list[Path]:
 
 
 def _ui_download_selected(page, n: int, dest: Path) -> tuple[list[Path], str]:
-    """Click the download button of the selection bar and collect the files."""
+    """Click the download button of the selection toolbar and collect the files."""
     got = []
 
     def handler(download):
@@ -2555,17 +3228,30 @@ def _ui_download_selected(page, n: int, dest: Path) -> tuple[list[Path], str]:
         if not btn:
             return [], "download button not found"
         page.mouse.click(btn["x"], btn["y"])
+        # Verify the click registered: if selection stayed open and nothing started,
+        # retry once via DOM .click() on the toolbar Download button.
+        for _ in range(6):
+            _ui_wait(page, 250)
+            if got or not _ui_selected(page):
+                break
+        if not got and _ui_selected(page):
+            clicked = page.evaluate("() => window.__fkui.clickDownloadButton()")
+            if not clicked:
+                btn2 = page.evaluate("() => window.__fkui.downloadButton()")
+                if btn2:
+                    page.mouse.click(btn2["x"], btn2["y"])
         start = last = time.time()
         seen = 0
-        first_wait = max(45, min(180, 2 * n))   # WhatsApp zips large selections before triggering download
-        while time.time() - start < first_wait + 3 * n:
+        first_wait = max(60, min(240, 3 * n))   # WhatsApp zips / fetches large batches before downloading
+        total_wait = first_wait + max(60, 5 * n)
+        while time.time() - start < total_wait:
             _ui_wait(page, 250)
             if len(got) != seen:
                 seen, last = len(got), time.time()
-            if seen >= n or (seen == 1 and got[0].suggested_filename.lower().endswith(".zip")):
-                _ui_wait(page, 1200)            # catch any extra file
+            if seen >= n or (seen == 1 and (got[0].suggested_filename or "").lower().endswith(".zip")):
+                _ui_wait(page, 1200)            # catch any extra trailing file
                 break
-            idle_limit = first_wait if seen == 0 else 20
+            idle_limit = first_wait if seen == 0 else (45 if seen < n else 15)
             if time.time() - last > idle_limit:
                 break
     finally:
@@ -2588,7 +3274,8 @@ def _ui_download_selected(page, n: int, dest: Path) -> tuple[list[Path], str]:
 
 
 def _ui_download_all(page, dest: Path, ctx: dict, panel: int | None = None,
-                     links: int = 0, exp_docs: int | None = None) -> dict:
+                     links: int = 0, exp_media: int | None = None,
+                     exp_docs: int | None = None) -> dict:
     """Media tab then Docs tab: tick everything, click download."""
     res = {"ok": False, "files": [], "media": 0, "docs": 0, "error": ""}
     for tab, kind in (("Media", "media"), ("Docs", "docs")):
@@ -2614,7 +3301,8 @@ def _ui_download_all(page, dest: Path, ctx: dict, panel: int | None = None,
                 res["error"] = f"{tab} tab: {err or 'tab disappeared'}"
                 return res
         ctx["progress"](f"ticking all items in the {tab} tab")
-        n, err = _ui_select_all(page, kind, ctx, tab)
+        exp = exp_media if kind == "media" else exp_docs
+        n, err = _ui_select_all(page, kind, ctx, tab, expected=exp)
         if err:
             res["error"] = f"{tab} tab: {err}"
             return res
@@ -2851,7 +3539,7 @@ def _download_chat(page, chat: dict, ctx: dict) -> dict:
     _ui_wait(page, 350)
     ctx["progress"]("scrolling to the top of the chat")
     try:
-        page.evaluate("() => window.__fkui.scrollChatTop(20000)")
+        page.evaluate("() => window.__fkui.scrollChatTop(25000)")
     except Exception as exc:
         if _is_crashed_error(exc):
             raise
@@ -2865,7 +3553,7 @@ def _download_chat(page, chat: dict, ctx: dict) -> dict:
         the 'Media, links and docs' count (the index when it is unknown)."""
         idx, full = s["itemsIndex"], s["itemsFull"]
         lk = s["counts"]["links"] or 0
-        if panel is None:
+        if panel is None or panel == 0:
             return idx or full
         cands = [lst for lst in (idx, full) if lst] or [[]]
         return min(cands, key=lambda lst: (abs(len(lst) + lk - panel), lst is not idx))
@@ -2874,11 +3562,21 @@ def _download_chat(page, chat: dict, ctx: dict) -> dict:
         return len(pick(s)) + (s["counts"]["links"] or 0)
 
     scan = page.evaluate("(id) => window.__fkwa.scan(id)", eff_id)
-    for _ in range(3):
-        if panel is None or wpp_total(scan) >= panel:
+    for _ in range(5):
+        cur_items = pick(scan)
+        cur_texts = scan.get("texts") or []
+        if panel is not None and panel > 0 and wpp_total(scan) >= panel:
             break
-        _ui_wait(page, 1500)        # messages still arriving from the phone
+        if (panel is None or panel == 0) and (cur_items or cur_texts):
+            break
+        _ui_wait(page, 1500)        # messages still arriving from the phone / cold chat hydrating
         scan = page.evaluate("(id) => window.__fkwa.scan(id)", eff_id)
+
+    if panel == 0 and wpp_total(scan) > 0:
+        refreshed = _read_panel_count(page)
+        if refreshed is not None and refreshed > 0:
+            panel = refreshed
+            row["panel_count"] = panel
 
     items = pick(scan)
     lists_info = f"index {len(scan['itemsIndex'])} / chat {len(scan['itemsFull'])}"
@@ -2896,6 +3594,10 @@ def _download_chat(page, chat: dict, ctx: dict) -> dict:
     row["docs"] = exp_docs
     row["own"] = sum(1 for it in items if it["fromMe"])
 
+    max_exp_media = max(
+        sum(1 for it in lst if it["kind"] in ("image", "video"))
+        for lst in (scan["itemsIndex"], scan["itemsFull"])
+    )
     max_exp_docs = max(
         sum(1 for it in lst if it["kind"] == "document")
         for lst in (scan["itemsIndex"], scan["itemsFull"])
@@ -2905,7 +3607,8 @@ def _download_chat(page, chat: dict, ctx: dict) -> dict:
     try:
         def try_ui() -> dict:
             res = _ui_download_all(page, tmp / "ui", ctx,
-                                   panel=panel, links=links, exp_docs=max_exp_docs)
+                                   panel=panel, links=links,
+                                   exp_media=max_exp_media, exp_docs=max_exp_docs)
 
             if not res["ok"] and not _is_stopped(ctx["task_id"]):
                 shot = _ui_debug(page, ctx, row["phone"], res["error"])   # before closing
@@ -2918,10 +3621,17 @@ def _download_chat(page, chat: dict, ctx: dict) -> dict:
                         "problem": f"media panel: {res['error']}"}
             files = [{"path": p, "name": p.name, "mime": mimetypes.guess_type(p.name)[0] or "",
                       "own": _sent_by_me(p.name, items), "sha": _sha1(p)} for p in res["files"]]
+            exp_total = exp_media + exp_docs
             if (res["media"], res["docs"]) != (exp_media, exp_docs):
-                log.info("[B%d] %s: media panel ticked %d media + %d docs (WA-JS lists %d + %d, panel %s) — keeping media panel",
+                log.info("[B%d] %s: media panel ticked %d media + %d docs (WA-JS lists %d + %d, panel %s)",
                          ctx["slot"], row["phone"], res["media"], res["docs"], exp_media, exp_docs, panel)
-            return {"used": "ui", "files": files, "failed": [], "problem": "",
+            # If Media Panel missed items badly (e.g. got 0 or 1 out of 37-39 photos), trigger WA-JS fallback!
+            problem = ""
+            if exp_total > 0 and len(files) == 0:
+                problem = f"media panel returned 0 files while WA-JS sees {exp_total}"
+            elif exp_total >= 3 and len(files) < max(2, int(exp_total * 0.70)):
+                problem = f"media panel incomplete ({len(files)}/{exp_total} items)"
+            return {"used": "ui", "files": files, "failed": [], "problem": problem,
                     "label": f"media panel ({res['media']} media + {res['docs']} docs)"}
 
         def try_wpp() -> dict:
@@ -3112,8 +3822,10 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
             ids = own_known
             known = own_known
             row["id_source"] = "; ".join(f"OD{d}: {own_finder.sources(d)}" for d in ids)[:500]
+            ai_notes: list[str] = []
         else:
             ocr_files = [f for f in files if not f["own"] and _is_ocr_file(f)]
+            ocr_text_by_path: dict[str, list[str]] = {}
             pool = _get_ocr_pool()
             futures = [(f, pool.submit(_ocr_file, str(f["path"]), f["mime"])) for f in ocr_files]
             for f, fut in futures:
@@ -3122,6 +3834,7 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
                 except Exception as exc:
                     log.warning("OCR failed for %s: %s", f["name"], exc)
                     continue
+                ocr_text_by_path[str(f["path"])] = lines
                 if ship_date and not any_shipped:
                     any_shipped = ship_date
                 matched_ids = finder.add_ocr(lines, f["name"])
@@ -3131,9 +3844,9 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
                         for d in matched_ids:
                             shipped_by_id.setdefault(d, ship_date)
 
-            # Pass 2 (Deep Rescue): only runs on the rare chat where Pass 1 found 0 order IDs.
-            # Scans full-res contrast-enhanced + dark-mode inverted images (and falls back to
-            # own images if customer files still yield nothing).
+            # Pass 2 (Deep Rescue): runs on the rare chat where Pass 1 found 0 order IDs.
+            # Scans full-res contrast-enhanced, dark-mode inverted, and rotated images
+            # (and falls back to own images if customer files still yield nothing).
             if not finder.ids() and not own_ids:
                 rescue_targets = list(ocr_files)
                 for candidate_group, tag in (
@@ -3154,6 +3867,8 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
                         except Exception as exc:
                             log.warning("Rescue OCR failed for %s: %s", f["name"], exc)
                             continue
+                        if lines and not ocr_text_by_path.get(str(f["path"])):
+                            ocr_text_by_path[str(f["path"])] = lines
                         if ship_date and not any_shipped:
                             any_shipped = ship_date
                         matched_ids = finder.add_ocr(lines, f["name"] + " [rescue]")
@@ -3162,6 +3877,24 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
                             if ship_date:
                                 for d in matched_ids:
                                     shipped_by_id.setdefault(d, ship_date)
+
+            # Pass 3 (Gemini AI Vision Fallback): runs only if both Pass 1 & Deep Rescue OCR
+            # found zero order IDs — uses Copilot's Gemini API key to inspect candidate media/text.
+            ai_notes = []
+            if not finder.ids() and not own_ids:
+                ai_found, ai_matched, _ai_model = _ai_find_order_ids_fallback(
+                    files=files,
+                    scan_texts=scan.get("texts") or [],
+                    finder=finder,
+                    ocr_text_by_path=ocr_text_by_path,
+                    order_shots=order_shots,
+                    shipped_by_id=shipped_by_id,
+                    phone=row["phone"],
+                )
+                if ai_matched:
+                    ai_notes.append("AI has found the order id and order id is matched in the Flipkart order report file")
+                elif ai_found:
+                    ai_notes.append("AI has found the order id (not matched in the Flipkart order report file)")
 
             ids = finder.ids()
             known = [d for d in ids if finder.found[d]["known"]]
@@ -3187,6 +3920,8 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
                 reason += " | " + " / ".join(ship_parts)
             elif any_shipped:
                 reason += f" | Shipped {any_shipped}"
+            if ai_notes:
+                reason += " | " + "; ".join(ai_notes)
             return finish("failed", reason, wa_action="read")
 
         oid = ids[0]
@@ -3198,6 +3933,8 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
             ship_date = shipped_by_id.get(oid) or any_shipped
             if ship_date:
                 reason += f" | Shipped {ship_date}"
+            if ai_notes:
+                reason += " | " + "; ".join(ai_notes)
             return finish("failed", reason, wa_action="unread")
 
         entry = index.by_digits[oid]
@@ -3221,8 +3958,9 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
                 f"and move to {PREMIUM_4X6_FOLDER_NAME}"
                 if is_4x6_order and files_to_save else ""
             )
+            dry_notes = notes + ai_notes
             return finish("matched", f"{len(files_to_save)} file(s) would be saved{extra}{move_note}"
-                          + (f"; {'; '.join(notes)}" if notes else ""),
+                          + (f"; {'; '.join(dry_notes)}" if dry_notes else ""),
                           wa_action="read")
 
         # 5. Per-order lock: clear existing files, save downloaded files EXCEPT
@@ -3281,7 +4019,7 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
 
         # Partial result -> keep archived, mark as read
         if notes:
-            return finish("partial", "; ".join(notes), wa_action="read")
+            return finish("partial", "; ".join(notes + ai_notes), wa_action="read")
 
         # Done & media saved -> UNARCHIVE the chat
         done_parts = [f"{saved} saved"]
@@ -3291,6 +4029,8 @@ def _post_process_chat(payload: dict, shared: dict) -> dict:
             done_parts.append(f"{already} already in folder")
         if moved_4x6_name:
             done_parts.append(f"moved to {PREMIUM_4X6_FOLDER_NAME}/{moved_4x6_name}")
+        if ai_notes:
+            done_parts.extend(ai_notes)
         return finish("done", ", ".join(done_parts), wa_action="unarchive")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

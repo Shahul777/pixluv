@@ -17,6 +17,7 @@ Standalone, zero-overhead AI assistant & automation brain for PixLuv:
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import logging
@@ -73,6 +74,7 @@ _DEFAULT_CONFIG = {
     "gemini_api_key": "",
     "gemini_model": "gemini-3.5-flash-lite",
     "track_moves": "1",
+    "polaroid_ai_buttons": "1",
     "auto_assistant": "0",
     "wake_word": "0",
     "voice_reply": "0",
@@ -257,6 +259,25 @@ def init_memory_db() -> None:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_rl_uid ON remote_logs(run_uid, id ASC)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS token_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    api_key_hint TEXT NOT NULL DEFAULT '',
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    thoughts_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    created_ts INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tu_ts ON token_usage(created_ts DESC)"
             )
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             for k, v in _DEFAULT_CONFIG.items():
@@ -2628,6 +2649,7 @@ def _call_gemini_rest(api_key: str, model: str, user_msg: str, history: list[dic
         )
         with urllib.request.urlopen(req, timeout=25) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        record_gemini_usage(data.get("usageMetadata"), source="copilot_chat", model=model, api_key=api_key)
 
         cands = data.get("candidates") or []
         if not cands:
@@ -2895,9 +2917,12 @@ def _run_local_agent_engine(
     return "\n".join(lines), actions, "local-engine"
 
 
-# ── OpenCV Face-Safe & Habit-Aware Polaroid Auto-Framer ───────────────────
+# ── Hybrid Gemini Vision + OpenCV Polaroid Auto-Framer ───────────────────
+_EXTRA_CASCADES: dict[str, str] = {}
+
+
 def _get_face_cascade():
-    """Return a thread-local cv2.CascadeClassifier (OpenCV cascades are not thread-safe)."""
+    """Return a thread-local primary + secondary cv2.CascadeClassifier set."""
     global _FACE_XML_PATH
     clf = getattr(_FACE_LOCAL, "cascade", None)
     if clf is None:
@@ -2910,19 +2935,103 @@ def _get_face_cascade():
                 pass
             if _FACE_XML_PATH is None:
                 _FACE_XML_PATH = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+            for cname in ("haarcascade_frontalface_alt2.xml", "haarcascade_profileface.xml"):
+                cpath = os.path.join(cv2.data.haarcascades, cname)
+                if os.path.isfile(cpath):
+                    _EXTRA_CASCADES[cname] = cpath
         clf = cv2.CascadeClassifier(_FACE_XML_PATH)
         _FACE_LOCAL.cascade = clf
+        _FACE_LOCAL.extras = {
+            cname: cv2.CascadeClassifier(cpath)
+            for cname, cpath in _EXTRA_CASCADES.items()
+        }
     return clf
 
 
-def _solve_crop_axis(span0: float, span1: float, center: float, vis_frac: float) -> tuple[float, bool]:
+def _detect_faces_multicascade(gray_img, allow_strict: bool = False):
+    """Detect frontal and profile faces reliably on small Polaroid thumbnails via upscaling + CLAHE."""
+    import cv2
+
+    gh, gw = gray_img.shape[:2]
+    min_side = max(1, min(gh, gw))
+    # Upscale small (120-200px) thumbnails so distant/full-body faces exceed minSize cleanly
+    scale = max(1.0, min(3.0, 380.0 / float(min_side)))
+    if scale > 1.08:
+        work = cv2.resize(
+            gray_img,
+            (max(32, round(gw * scale)), max(32, round(gh * scale))),
+            interpolation=cv2.INTER_CUBIC,
+        )
+    else:
+        scale = 1.0
+        work = gray_img
+
+    try:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        work = clahe.apply(work)
+    except Exception:
+        pass
+
+    wh, ww = work.shape[:2]
+    primary = _get_face_cascade()
+    extras = getattr(_FACE_LOCAL, "extras", {}) or {}
+    min_f = max(20, int(min(wh, ww) * (0.11 if allow_strict else 0.065)))
+    nb = 5 if allow_strict else 4
+
+    boxes: list[tuple[int, int, int, int]] = []
+    for det_clf in [primary, extras.get("haarcascade_frontalface_alt2.xml")]:
+        if det_clf is None:
+            continue
+        found = det_clf.detectMultiScale(work, scaleFactor=1.08, minNeighbors=nb, minSize=(min_f, min_f))
+        if len(found) > 0:
+            boxes.extend((int(x), int(y), int(fw), int(fh)) for (x, y, fw, fh) in found)
+            if len(boxes) >= 1 and allow_strict:
+                break
+
+    if not boxes and not allow_strict:
+        prof = extras.get("haarcascade_profileface.xml")
+        if prof is not None:
+            found_l = prof.detectMultiScale(work, scaleFactor=1.08, minNeighbors=4, minSize=(min_f, min_f))
+            if len(found_l) > 0:
+                boxes.extend((int(x), int(y), int(fw), int(fh)) for (x, y, fw, fh) in found_l)
+            else:
+                flipped = cv2.flip(work, 1)
+                found_r = prof.detectMultiScale(flipped, scaleFactor=1.08, minNeighbors=4, minSize=(min_f, min_f))
+                if len(found_r) > 0:
+                    boxes.extend((ww - int(x) - int(fw), int(y), int(fw), int(fh)) for (x, y, fw, fh) in found_r)
+
+    if not boxes:
+        return []
+
+    # Map detections back to `gray_img` coordinates and deduplicate overlapping boxes
+    normed = [
+        (int(round(x / scale)), int(round(y / scale)), max(1, int(round(fw / scale))), max(1, int(round(fh / scale))))
+        for (x, y, fw, fh) in boxes
+    ]
+    dedup: list[tuple[int, int, int, int]] = []
+    for b in sorted(normed, key=lambda r: r[2] * r[3], reverse=True):
+        bx0, by0, bfw, bfh = b
+        bcx, bcy = bx0 + bfw * 0.5, by0 + bfh * 0.5
+        if any(ox0 <= bcx <= ox0 + ofw and oy0 <= bcy <= oy0 + ofh for (ox0, oy0, ofw, ofh) in dedup):
+            continue
+        dedup.append(b)
+    return dedup
+
+
+def _solve_crop_axis(
+    span0: float,
+    span1: float,
+    center: float,
+    vis_frac: float,
+    target_vis_pos: float = 0.5,
+) -> tuple[float, bool]:
     """Solve offset anchor in [0..1] keeping [span0..span1] inside visible crop window [a*(1-v)..a*(1-v)+v]."""
     if vis_frac >= 0.998:
         return 0.5, True
     slack = 1.0 - vis_frac
     a_upper = span0 / slack
     a_lower = (span1 - vis_frac) / slack
-    a_ideal = (center - 0.5 * vis_frac) / slack
+    a_ideal = (center - target_vis_pos * vis_frac) / slack
     lo_clamped = max(0.0, a_lower)
     hi_clamped = min(1.0, a_upper)
     if lo_clamped <= hi_clamped + 1e-4:
@@ -2933,6 +3042,179 @@ def _solve_crop_axis(span0: float, span1: float, center: float, vis_frac: float)
     return max(0.0, min(1.0, 0.72 * head_bias + 0.28 * a_ideal)), False
 
 
+def _rotate_norm_box_cw(box: tuple[float, float, float, float], rot_cw: int) -> tuple[float, float, float, float]:
+    """Rotate a normalized [x0, y0, x1, y1] box clockwise by 0/90/180/270 degrees."""
+    x0, y0, x1, y1 = box
+    r = rot_cw % 360
+    if r == 90:
+        return (max(0.0, 1.0 - y1), x0, min(1.0, 1.0 - y0), x1)
+    if r == 180:
+        return (max(0.0, 1.0 - x1), max(0.0, 1.0 - y1), min(1.0, 1.0 - x0), min(1.0, 1.0 - y0))
+    if r == 270:
+        return (y0, max(0.0, 1.0 - x1), y1, min(1.0, 1.0 - x0))
+    return (x0, y0, x1, y1)
+
+
+def _compute_framing_from_upright(
+    idx: int,
+    orig_w: int,
+    orig_h: int,
+    frame_w: float,
+    frame_h: float,
+    layout_rotate: bool,
+    habits: dict[str, dict[str, Any]],
+    variant: str,
+    best_rot: int,
+    faces_count: int,
+    subject_box: tuple[float, float, float, float] | None,
+    box_is_face: bool,
+    prefer_mode: str = "",
+    gray_fallback: Any = None,
+    source_tag: str = "OpenCV",
+    force_fit: bool = False,
+) -> dict[str, Any]:
+    """Shared Polaroid framing solver producing exact (mode, rotation, zoom, dom_x, dom_y)."""
+    import cv2
+    import numpy as np
+
+    upright_frm_w = frame_h if layout_rotate else frame_w
+    upright_frm_h = frame_w if layout_rotate else frame_h
+
+    rot = best_rot % 360 if best_rot in (90, 180, 270) else 0
+    w, h = (orig_h, orig_w) if rot in (90, 270) else (orig_w, orig_h)
+
+    aspect_bucket = "square" if abs(w - h) / max(1, max(w, h)) < 0.12 else ("landscape" if w > h else "portrait")
+    habit = habits.get(f"{variant}:{aspect_bucket}") or habits.get(f"4x3:{aspect_bucket}") or {}
+    learned_zoom = float(habit.get("avg_zoom") or 1.0)
+    learned_fit = bool(habit.get("prefer_fit"))
+
+    img_ar = float(w) / max(1.0, float(h))
+    frm_ar = float(upright_frm_w) / max(1.0, float(upright_frm_h))
+    ar_ratio = max(img_ar / frm_ar, frm_ar / img_ar)
+
+    upright_fill_scale = max(upright_frm_w / max(1.0, float(w)), upright_frm_h / max(1.0, float(h)))
+    upright_fit_scale = min(upright_frm_w / max(1.0, float(w)), upright_frm_h / max(1.0, float(h)))
+    true_min_zoom = round(max(0.25, min(1.0, upright_fit_scale / max(1e-5, upright_fill_scale))), 2)
+
+    def _vis_window(z: float) -> tuple[float, float]:
+        z_eff = max(1.0, z)
+        sc_w = float(w) * upright_fill_scale * z_eff
+        sc_h = float(h) * upright_fill_scale * z_eff
+        return min(1.0, upright_frm_w / max(1.0, sc_w)), min(1.0, upright_frm_h / max(1.0, sc_h))
+
+    mode = "fill"
+    zoom = 1.0
+    ux = 0.5
+    uy = 0.32
+    reason = f"{source_tag}: upper-center FILL"
+
+    if force_fit:
+        mode = "fit"
+        zoom = true_min_zoom
+        ux = 0.5
+        uy = 0.5
+        reason = f"{source_tag}: FIT to preserve all wording/design content"
+    elif subject_box is not None:
+        fx0, fy0, fx1, fy1 = _rotate_norm_box_cw(subject_box, rot)
+        span_x = max(0.05, fx1 - fx0)
+        span_y = max(0.05, fy1 - fy0)
+
+        # Preserve generous headroom above faces while avoiding excessive zooming
+        # (zoom stays 1.0 by default so maximum scene/outfit content stays visible).
+        if box_is_face:
+            head_top = max(0.0, fy0 - span_y * 0.28)
+            chin_bot = min(1.0, fy1 + span_y * 0.16)
+            left_pad = max(0.0, fx0 - span_x * 0.14)
+            right_pad = min(1.0, fx1 + span_x * 0.14)
+            target_y = 0.36 if fy0 < 0.45 else 0.48
+        else:
+            head_top = max(0.0, fy0 - span_y * 0.08)
+            chin_bot = min(1.0, fy1 + span_y * 0.08)
+            left_pad = max(0.0, fx0 - span_x * 0.08)
+            right_pad = min(1.0, fx1 + span_x * 0.08)
+            target_y = 0.42
+
+        fcx = 0.5 * (left_pad + right_pad)
+        fcy = 0.5 * (head_top + chin_bot)
+
+        vx1, vy1 = _vis_window(1.0)
+        ax, ok_x = _solve_crop_axis(left_pad, right_pad, fcx, vx1, target_vis_pos=0.50)
+        ay, ok_y = _solve_crop_axis(head_top, chin_bot, fcy, vy1, target_vis_pos=target_y)
+
+        # Tight box check without padding to tell whether FILL physically slices a face
+        ax_t, ok_xt = _solve_crop_axis(fx0, fx1, 0.5 * (fx0 + fx1), vx1, target_vis_pos=0.50)
+        ay_t, ok_yt = _solve_crop_axis(max(0.0, fy0 - span_y * 0.10), fy1, 0.5 * (fy0 + fy1), vy1, target_vis_pos=target_y)
+
+        # Only use FIT when FILL would genuinely slice faces/group or extreme full-body framing demands it
+        need_fit = (
+            (not ok_xt or not ok_yt) and (faces_count >= 2 or prefer_mode == "fit" or ar_ratio >= 1.50)
+        ) or (prefer_mode == "fit" and ar_ratio >= 1.32 and not (ok_x and ok_y))
+
+        if need_fit:
+            mode = "fit"
+            zoom = true_min_zoom
+            ux, uy = 0.5, 0.5
+            reason = f"{source_tag}: FIT to avoid slicing {faces_count} face(s)/extreme ratio"
+        elif ok_x and ok_y:
+            mode = "fill"
+            zoom = 1.0
+            ux, uy = ax, ay
+            reason = f"{source_tag}: full-scene FILL ({faces_count} face(s))"
+        else:
+            mode = "fill"
+            zoom = 1.0
+            ux, uy = ax_t, ay_t
+            reason = f"{source_tag}: headroom-safe FILL ({faces_count} face(s))"
+    else:
+        # No faces / subject box returned: center horizontally and keep upper-third bias
+        # so maximum portrait content stays visible in FILL mode.
+        if gray_fallback is not None:
+            edges = np.abs(cv2.Laplacian(gray_fallback, cv2.CV_32F))
+            gh, gw = gray_fallback.shape[:2]
+            col_w = edges.sum(axis=0)
+            tot_x = float(col_w.sum())
+            if tot_x > 0:
+                ux = max(0.32, min(0.68, float(np.sum(np.arange(gw) * col_w) / tot_x / gw)))
+            row_w = edges[:max(1, int(gh * 0.55)), :].sum(axis=1)
+            tot_y = float(row_w.sum())
+            if tot_y > 0:
+                uy_top = float(np.sum(np.arange(len(row_w)) * row_w) / tot_y / max(1, gh))
+                uy = max(0.18, min(0.34, uy_top))
+        if prefer_mode == "fit" and ar_ratio >= 1.25:
+            mode = "fit"
+            zoom = true_min_zoom
+            ux, uy = 0.5, 0.5
+            reason = f"{source_tag}: full-content FIT"
+        else:
+            mode = "fill"
+            zoom = 1.0
+            vx_z, vy_z = _vis_window(zoom)
+            ux, _ = _solve_crop_axis(max(0.0, ux - 0.14), min(1.0, ux + 0.14), ux, vx_z, target_vis_pos=0.50)
+            uy, _ = _solve_crop_axis(max(0.0, uy - 0.16), min(1.0, uy + 0.16), uy, vy_z, target_vis_pos=0.35)
+            reason = f"{source_tag}: upper-safe FILL"
+
+    ux = max(0.0, min(1.0, ux))
+    uy = max(0.0, min(1.0, uy))
+    # Map upright coordinates (ux, uy) back to post-rotation sheet cell coordinates (dom_x, dom_y)
+    if layout_rotate:
+        dom_x = round(1.0 - uy, 3)
+        dom_y = round(ux, 3)
+    else:
+        dom_x = round(ux, 3)
+        dom_y = round(uy, 3)
+
+    return {
+        "index": idx,
+        "mode": mode,
+        "rotation": rot,
+        "zoom": zoom,
+        "x": dom_x,
+        "y": dom_y,
+        "faces": int(faces_count),
+        "reason": reason,
+    }
+
+
 def _analyze_single_preview_slot(
     img_path: Path,
     cell_info: dict[str, Any],
@@ -2940,7 +3222,7 @@ def _analyze_single_preview_slot(
     habits: dict[str, dict[str, Any]],
     variant: str,
 ) -> dict[str, Any]:
-    """Compute exact, fast face-safe (mode, rotation, zoom, x, y) in post-rotation DOM coordinates."""
+    """OpenCV multi-cascade fallback framer for a single preview thumbnail."""
     import cv2
     import numpy as np
 
@@ -2969,185 +3251,129 @@ def _analyze_single_preview_slot(
     except Exception:
         return default_out
 
-    # Thumbnails for layout_rotate=True were saved pre-rotated -90 deg CW (.rotate(-90)),
-    # so top-of-head sits at DOM +X. Un-rotate 90 deg CCW so face detection runs upright.
-    if layout_rotate:
-        work = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        upright_frm_w, upright_frm_h = frame_h, frame_w
-    else:
-        work = bgr
-        upright_frm_w, upright_frm_h = frame_w, frame_h
-
+    work = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE) if layout_rotate else bgr
     orig_h, orig_w = work.shape[:2]
-    max_side = max(orig_h, orig_w)
-    if max_side > 320:
-        ds = 320.0 / float(max_side)
-        small = cv2.resize(work, (max(32, round(orig_w * ds)), max(32, round(orig_h * ds))), interpolation=cv2.INTER_AREA)
-    else:
-        small = work
+    gray0 = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
 
-    gray0 = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    cascade = _get_face_cascade()
-
+    # Keep rotation=0 by default: imageplacer already handles EXIF + landscape alignment,
+    # whereas rotating sideways thumbnails blindly caused upside-down/clipped prints.
     best_rot = 0
     best_gray = gray0
-    sh0, sw0 = gray0.shape[:2]
-    min_f_0 = max(18, int(min(sh0, sw0) * 0.08))
-    faces = cascade.detectMultiScale(gray0, scaleFactor=1.10, minNeighbors=5, minSize=(min_f_0, min_f_0))
-    if len(faces) == 0:
-        # Check rotated orientations only with stricter threshold so patterns don't trigger spurious flips
-        best_area = 0.0
-        for rot_deg, rot_code in (
-            (90, cv2.ROTATE_90_CLOCKWISE),
-            (270, cv2.ROTATE_90_COUNTERCLOCKWISE),
-            (180, cv2.ROTATE_180),
-        ):
-            g_rot = cv2.rotate(gray0, rot_code)
-            rh, rw = g_rot.shape[:2]
-            min_f_r = max(20, int(min(rh, rw) * 0.12))
-            f_rot = cascade.detectMultiScale(g_rot, scaleFactor=1.10, minNeighbors=6, minSize=(min_f_r, min_f_r))
-            if len(f_rot) > 0:
-                area = sum(float(fw * fh) for (_, _, fw, fh) in f_rot) / float(max(1, rw * rh))
-                if area > best_area:
-                    best_area = area
-                    best_rot = rot_deg
-                    faces = f_rot
-                    best_gray = g_rot
+    faces = _detect_faces_multicascade(gray0, allow_strict=False)
 
-    if best_rot in (90, 270):
-        w, h = orig_h, orig_w
-    else:
-        w, h = orig_w, orig_h
-    gw, gh = best_gray.shape[1], best_gray.shape[0]
-
-    aspect_bucket = "square" if abs(w - h) / max(1, max(w, h)) < 0.12 else ("landscape" if w > h else "portrait")
-    habit = habits.get(f"{variant}:{aspect_bucket}") or habits.get(f"4x3:{aspect_bucket}") or {}
-    learned_zoom = float(habit.get("avg_zoom") or 1.0)
-    learned_fit = bool(habit.get("prefer_fit"))
-
-    img_ar = float(w) / max(1.0, float(h))
-    frm_ar = float(upright_frm_w) / max(1.0, float(upright_frm_h))
-    ar_ratio = max(img_ar / frm_ar, frm_ar / img_ar)
-
-    upright_fill_scale = max(upright_frm_w / max(1.0, float(w)), upright_frm_h / max(1.0, float(h)))
-    upright_fit_scale = min(upright_frm_w / max(1.0, float(w)), upright_frm_h / max(1.0, float(h)))
-    true_min_zoom = round(max(0.25, min(1.0, upright_fit_scale / max(1e-5, upright_fill_scale))), 2)
-
-    def _vis_window(z: float) -> tuple[float, float]:
-        z_eff = max(1.0, z)
-        sc_w = float(w) * upright_fill_scale * z_eff
-        sc_h = float(h) * upright_fill_scale * z_eff
-        return min(1.0, upright_frm_w / max(1.0, sc_w)), min(1.0, upright_frm_h / max(1.0, sc_h))
-
-    mode = "fill"
-    zoom = 1.0
-    ux = 0.5
-    uy = 0.36
-    reason = "Center-upper fill"
-
-    if len(faces) > 0:
+    subject_box: tuple[float, float, float, float] | None = None
+    if faces:
+        gh, gw = best_gray.shape[:2]
         fx0 = min(x for (x, y, fw, fh) in faces) / float(gw)
         fy0 = min(y for (x, y, fw, fh) in faces) / float(gh)
         fx1 = max(x + fw for (x, y, fw, fh) in faces) / float(gw)
         fy1 = max(y + fh for (x, y, fw, fh) in faces) / float(gh)
-        face_span_x = fx1 - fx0
-        face_span_y = fy1 - fy0
-
-        head_top = max(0.0, fy0 - face_span_y * 0.30)
-        chin_bot = min(1.0, fy1 + face_span_y * 0.14)
-        left_pad = max(0.0, fx0 - face_span_x * 0.14)
-        right_pad = min(1.0, fx1 + face_span_x * 0.14)
-        fcx = 0.5 * (left_pad + right_pad)
-        fcy = 0.5 * (head_top + chin_bot)
-
-        pref_z = 1.0
-        if learned_zoom > 1.03:
-            pref_z = min(1.22, learned_zoom)
-        elif max(face_span_x, face_span_y) < 0.22 and len(faces) == 1:
-            pref_z = 1.12
-
-        chosen_z = None
-        chosen_ux, chosen_uy = 0.5, 0.36
-        for cand_z in ([pref_z, 1.0] if pref_z > 1.01 else [1.0]):
-            vx, vy = _vis_window(cand_z)
-            ax, ok_x = _solve_crop_axis(left_pad, right_pad, fcx, vx)
-            ay, ok_y = _solve_crop_axis(head_top, chin_bot, fcy, vy)
-            if ok_x and ok_y:
-                chosen_z = round(cand_z, 2)
-                chosen_ux, chosen_uy = ax, ay
-                break
-
-        if chosen_z is not None and not (ar_ratio >= 1.55 and learned_fit):
-            mode = "fill"
-            zoom = chosen_z
-            ux, uy = chosen_ux, chosen_uy
-            reason = f"Face-safe FILL ({len(faces)} face(s), headroom protected)"
+        # Note: fx0..fy1 are already in `best_rot` orientation, so rotate_norm_box_cw receives rot=0
+        # unless we pass pre-rot coords. Easier: pass pre-rot dims if best_rot=0, or handle below.
+        if best_rot == 0:
+            subject_box = (fx0, fy0, fx1, fy1)
         else:
-            # Check even with tight face box whether Fill crops any face itself
-            vx1, vy1 = _vis_window(1.0)
-            ax_t, ok_xt = _solve_crop_axis(fx0, fx1, 0.5 * (fx0 + fx1), vx1)
-            ay_t, ok_yt = _solve_crop_axis(max(0.0, fy0 - face_span_y * 0.12), fy1, 0.5 * (fy0 + fy1), vy1)
-            if (not ok_xt or not ok_yt) or (ar_ratio >= 1.55 and learned_fit):
-                mode = "fit"
-                zoom = true_min_zoom
-                ux, uy = 0.5, 0.5
-                reason = f"Switch to FIT so {len(faces)} face(s) are never cropped"
-            else:
-                mode = "fill"
-                zoom = 1.0
-                ux, uy = ax_t, ay_t
-                reason = f"Headroom-clamped FILL ({len(faces)} face(s))"
-    else:
-        edges = np.abs(cv2.Laplacian(best_gray, cv2.CV_32F))
-        col_w = edges.sum(axis=0)
-        row_w = edges.sum(axis=1)
-        tot_w = float(col_w.sum())
-        if tot_w > 0:
-            ux = float(np.sum(np.arange(gw) * col_w) / tot_w / gw)
-            uy = float(np.sum(np.arange(gh) * row_w) / tot_w / gh)
-        vx1, vy1 = _vis_window(1.0)
-        border_clip_x = 0.0
-        border_clip_y = 0.0
-        if tot_w > 0:
-            if vx1 < 0.85:
-                k = max(1, int(gw * ((1.0 - vx1) * 0.45)))
-                border_clip_x = float(col_w[:k].sum() + col_w[-k:].sum()) / tot_w
-            if vy1 < 0.85:
-                k = max(1, int(gh * ((1.0 - vy1) * 0.45)))
-                border_clip_y = float(row_w[:k].sum() + row_w[-k:].sum()) / tot_w
-        if (ar_ratio >= 1.48 and max(border_clip_x, border_clip_y) >= 0.24) or (ar_ratio >= 1.65 and learned_fit):
-            mode = "fit"
-            zoom = true_min_zoom
-            ux, uy = 0.5, 0.5
-            reason = "Wide ratio/edge content -> Fit without border clip"
-        else:
-            mode = "fill"
-            zoom = round(max(1.0, min(1.15, learned_zoom)), 2)
-            vx_z, vy_z = _vis_window(zoom)
-            ux, _ = _solve_crop_axis(max(0.0, ux - 0.15), min(1.0, ux + 0.15), ux, vx_z)
-            uy, _ = _solve_crop_axis(max(0.0, uy - 0.15), min(1.0, uy + 0.15), uy, vy_z)
-            reason = "Saliency-centered Fill" + (f" ({best_rot} deg)" if best_rot else "")
+            # Map back from best_rot -> upright work so shared solver can rotate cleanly once
+            subject_box = _rotate_norm_box_cw((fx0, fy0, fx1, fy1), (360 - best_rot) % 360)
 
-    ux = max(0.0, min(1.0, ux))
-    uy = max(0.0, min(1.0, uy))
-    # Map upright coordinates (ux, uy) back to post-rotation sheet cell coordinates (dom_x, dom_y)
-    if layout_rotate:
-        dom_x = round(1.0 - uy, 3)
-        dom_y = round(ux, 3)
-    else:
-        dom_x = round(ux, 3)
-        dom_y = round(uy, 3)
+    return _compute_framing_from_upright(
+        idx=idx,
+        orig_w=orig_w,
+        orig_h=orig_h,
+        frame_w=frame_w,
+        frame_h=frame_h,
+        layout_rotate=layout_rotate,
+        habits=habits,
+        variant=variant,
+        best_rot=best_rot,
+        faces_count=len(faces),
+        subject_box=subject_box,
+        box_is_face=bool(faces),
+        gray_fallback=best_gray,
+        source_tag="OpenCV",
+    )
 
-    return {
-        "index": idx,
-        "mode": mode,
-        "rotation": best_rot,
-        "zoom": zoom,
-        "x": dom_x,
-        "y": dom_y,
-        "faces": int(len(faces)),
-        "reason": reason,
-    }
+
+def _call_gemini_polaroid_vision(
+    api_key: str,
+    model: str,
+    slot_images: list[tuple[int, bytes]],
+    variant: str,
+) -> tuple[dict[int, dict[str, Any]], str]:
+    """Send all upright board slot thumbnails in one Gemini Vision call and record token usage."""
+    if not slot_images or not api_key:
+        return {}, ""
+
+    prompt = (
+        f"You are an expert Polaroid photo editor framing {len(slot_images)} photos for {variant.upper()} prints.\n"
+        "For EACH [Slot i], inspect all faces/people, subject framing, and any wording/designs:\n"
+        "1. faces: integer count of visible human faces (0 if none).\n"
+        "2. box: [ymin, xmin, ymax, xmax] on a 0..1000 scale enclosing ALL visible faces/heads (eyes + forehead + hair) "
+        "or the main hero subject if no face is visible.\n"
+        "3. is_text_design: true if the image contains wording, quotes, typography, vision-board labels, poster/card graphics, "
+        "collage with text/frames, infographic, chart, certificate, or decorative design elements near edges where FILL cropping would cut letters or design content; "
+        "false for normal camera photos/portraits/scenery without important edge wording.\n"
+        "4. keep_full: true if is_text_design=true, OR if cropping to FILL would slice off any face, head, or critical top/bottom subject; "
+        "false for normal portraits/couples/selfies so they print cleanly in borderless FILL mode.\n\n"
+        'Return ONLY valid JSON: {"slots": [{"i": 0, "faces": 2, "is_text_design": false, "box": [80, 260, 420, 680], "keep_full": false}]}'
+    )
+
+
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    for idx, jpg_bytes in slot_images:
+        parts.append({"text": f"[Slot {idx}]"})
+        parts.append({
+            "inlineData": {
+                "mimeType": "image/jpeg",
+                "data": base64.b64encode(jpg_bytes).decode("ascii"),
+            }
+        })
+
+    models_to_try = [model] + [
+        m for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite-preview", "gemini-flash-latest") if m != model
+    ]
+    payload = json.dumps({
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 2400,
+            "responseMimeType": "application/json",
+        },
+    }).encode("utf-8")
+
+    for i, m_name in enumerate(models_to_try):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={api_key}"
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=28) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            record_gemini_usage(raw.get("usageMetadata"), source="polaroid_ai_place", model=m_name, api_key=api_key)
+            txt_parts = ((raw.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+            raw_txt = "".join(str(p.get("text") or "") for p in txt_parts).strip()
+            raw_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_txt, flags=re.I | re.S).strip()
+            m_obj = re.search(r"\{.*\}", raw_txt, flags=re.S)
+            parsed = json.loads(m_obj.group(0) if m_obj else raw_txt)
+            by_idx: dict[int, dict[str, Any]] = {}
+            for s in (parsed.get("slots") or []):
+                if isinstance(s, dict) and "i" in s:
+                    try:
+                        by_idx[int(s["i"])] = s
+                    except (TypeError, ValueError):
+                        pass
+            return by_idx, m_name
+        except urllib.error.HTTPError as he:
+            log.warning("Gemini Polaroid Vision (%s) HTTP %s", m_name, he.code)
+            if he.code in (404, 429, 500, 503) and i + 1 < len(models_to_try):
+                time.sleep(0.35)
+                continue
+            return {}, ""
+        except Exception as exc:
+            log.warning("Gemini Polaroid Vision (%s) failed: %s", m_name, exc)
+            if i + 1 < len(models_to_try):
+                time.sleep(0.35)
+                continue
+            return {}, ""
+    return {}, ""
 
 
 def _load_habit_lookup() -> dict[str, dict[str, Any]]:
@@ -3169,6 +3395,157 @@ def _mask_secret(secret: str) -> str:
     return "Set" if s else ""
 
 
+_TOKEN_RETENTION_SEC = 24 * 3600
+
+
+def record_gemini_usage(
+    usage_meta: dict[str, Any] | None,
+    source: str = "copilot_chat",
+    model: str = "",
+    api_key: str = "",
+) -> dict[str, int]:
+    """Persist Gemini API `usageMetadata` into SQLite and prune records older than 24 hours."""
+    meta = usage_meta if isinstance(usage_meta, dict) else {}
+    prompt_tok = int(meta.get("promptTokenCount") or 0)
+    output_tok = int(meta.get("candidatesTokenCount") or 0)
+    thoughts_tok = int(meta.get("thoughtsTokenCount") or 0)
+    total_tok = int(meta.get("totalTokenCount") or (prompt_tok + output_tok + thoughts_tok))
+    now_dt = datetime.now()
+    now_ts = int(now_dt.timestamp())
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    cutoff_ts = now_ts - _TOKEN_RETENTION_SEC
+    hint = _mask_secret(api_key)
+    try:
+        init_memory_db()
+        with _MEM_LOCK:
+            with _connect_mem() as conn:
+                conn.execute("DELETE FROM token_usage WHERE created_ts < ?", (cutoff_ts,))
+                conn.execute(
+                    """
+                    INSERT INTO token_usage (
+                        source, model, api_key_hint,
+                        prompt_tokens, output_tokens, thoughts_tokens, total_tokens,
+                        created_ts, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(source or "copilot_chat")[:40],
+                        str(model or "")[:80],
+                        hint,
+                        prompt_tok,
+                        output_tok,
+                        thoughts_tok,
+                        total_tok,
+                        now_ts,
+                        now_str,
+                    ),
+                )
+                conn.commit()
+    except Exception as exc:
+        log.warning("Could not record Gemini token usage: %s", exc)
+    return {
+        "prompt_tokens": prompt_tok,
+        "output_tokens": output_tok,
+        "thoughts_tokens": thoughts_tok,
+        "total_tokens": total_tok,
+    }
+
+
+def get_token_usage_summary() -> dict[str, Any]:
+    """Return today's and rolling 24-hour Gemini token usage from the database."""
+    init_memory_db()
+    now_dt = datetime.now()
+    now_ts = int(now_dt.timestamp())
+    cutoff_ts = now_ts - _TOKEN_RETENTION_SEC
+    today_prefix = now_dt.strftime("%Y-%m-%d")
+    cfg = get_config()
+    api_hint = _mask_secret(cfg.get("gemini_api_key") or "")
+
+    with _MEM_LOCK:
+        with _connect_mem() as conn:
+            conn.execute("DELETE FROM token_usage WHERE created_ts < ?", (cutoff_ts,))
+            conn.commit()
+
+            row_24h = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS calls,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(thoughts_tokens), 0) AS thoughts_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens
+                FROM token_usage
+                WHERE created_ts >= ?
+                """,
+                (cutoff_ts,),
+            ).fetchone()
+
+            row_today = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS calls,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(thoughts_tokens), 0) AS thoughts_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens
+                FROM token_usage
+                WHERE created_ts >= ? AND substr(created_at, 1, 10) = ?
+                """,
+                (cutoff_ts, today_prefix),
+            ).fetchone()
+
+            by_source = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT
+                        source,
+                        COUNT(*) AS calls,
+                        COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                        COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                        COALESCE(SUM(total_tokens), 0) AS total_tokens
+                    FROM token_usage
+                    WHERE created_ts >= ?
+                    GROUP BY source
+                    ORDER BY total_tokens DESC
+                    """,
+                    (cutoff_ts,),
+                ).fetchall()
+            ]
+
+            recent = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, source, model, api_key_hint, prompt_tokens, output_tokens, thoughts_tokens, total_tokens, created_at
+                    FROM token_usage
+                    WHERE created_ts >= ?
+                    ORDER BY id DESC
+                    LIMIT 15
+                    """,
+                    (cutoff_ts,),
+                ).fetchall()
+            ]
+
+    return {
+        "ok": True,
+        "date": today_prefix,
+        "api_key_masked": api_hint,
+        "today_calls": int(row_today["calls"] or 0),
+        "today_prompt_tokens": int(row_today["prompt_tokens"] or 0),
+        "today_output_tokens": int(row_today["output_tokens"] or 0),
+        "today_thoughts_tokens": int(row_today["thoughts_tokens"] or 0),
+        "today_total_tokens": int(row_today["total_tokens"] or 0),
+        "last_24h_calls": int(row_24h["calls"] or 0),
+        "last_24h_prompt_tokens": int(row_24h["prompt_tokens"] or 0),
+        "last_24h_output_tokens": int(row_24h["output_tokens"] or 0),
+        "last_24h_thoughts_tokens": int(row_24h["thoughts_tokens"] or 0),
+        "last_24h_total_tokens": int(row_24h["total_tokens"] or 0),
+        "by_source": by_source,
+        "recent": recent,
+    }
+
+
 def _config_public_payload(cfg: dict[str, str], include_instructions: bool = False) -> dict[str, Any]:
     key = cfg.get("gemini_api_key") or ""
     tg_tok = cfg.get("telegram_bot_token") or ""
@@ -3178,6 +3555,7 @@ def _config_public_payload(cfg: dict[str, str], include_instructions: bool = Fal
         "api_key_masked": _mask_secret(key),
         "gemini_model": _normalize_gemini_model(cfg.get("gemini_model", "gemini-3.5-flash-lite")),
         "track_moves": cfg.get("track_moves") == "1",
+        "polaroid_ai_buttons": cfg.get("polaroid_ai_buttons", "1") == "1",
         "auto_assistant": cfg.get("auto_assistant") == "1",
         "wake_word": cfg.get("wake_word") == "1",
         "voice_reply": cfg.get("voice_reply") == "1",
@@ -3201,7 +3579,7 @@ def route_config():
     data = request.get_json(silent=True) or {}
     updates: dict[str, Any] = {}
     for k in (
-        "gemini_api_key", "gemini_model", "track_moves", "auto_assistant",
+        "gemini_api_key", "gemini_model", "track_moves", "polaroid_ai_buttons", "auto_assistant",
         "wake_word", "voice_reply", "custom_instructions",
         "telegram_enabled", "telegram_bot_token", "telegram_allowed_chat_ids", "telegram_notify_all",
     ):
@@ -3235,8 +3613,9 @@ def route_test_key():
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             d = json.loads(resp.read().decode("utf-8"))
+        usage = record_gemini_usage(d.get("usageMetadata"), source="test_key", model=model, api_key=api_key)
         txt = ((d.get("candidates") or [{}])[0].get("content") or {}).get("parts", [{}])[0].get("text", "OK")
-        return jsonify({"ok": True, "model": model, "reply": txt.strip()[:80]})
+        return jsonify({"ok": True, "model": model, "reply": txt.strip()[:80], "usage": usage, "token_usage": get_token_usage_summary()})
     except urllib.error.HTTPError as he:
         err_body = he.read().decode("utf-8", errors="replace")
         return jsonify({"ok": False, "status": he.code, "error": err_body[:300]}), 400
@@ -3326,7 +3705,19 @@ def process_copilot_chat(msg: str, context: dict[str, Any] | None = None, prefix
         "engine": engine,
         "actions": actions,
         "auto_assistant": cfg.get("auto_assistant") == "1",
+        "token_usage": get_token_usage_summary(),
     }
+
+
+@copilot_bp.route("/tokens", methods=["GET", "DELETE"])
+def route_tokens():
+    if request.method == "DELETE":
+        init_memory_db()
+        with _MEM_LOCK:
+            with _connect_mem() as conn:
+                conn.execute("DELETE FROM token_usage")
+                conn.commit()
+    return jsonify(get_token_usage_summary())
 
 
 @copilot_bp.route("/chat", methods=["POST"])
@@ -3395,7 +3786,9 @@ def route_track_move():
 
 @copilot_bp.route("/polaroid-analyze", methods=["POST"])
 def route_polaroid_analyze():
-    """Analyze current Polaroid preview board thumbnails in parallel for face-safe placement."""
+    """Analyze current Polaroid preview board thumbnails via Gemini Vision (with OpenCV multi-cascade fallback)."""
+    import cv2
+    import numpy as np
     import polaroid_tool
 
     data = request.get_json(silent=True) or {}
@@ -3426,7 +3819,77 @@ def route_polaroid_analyze():
     t0 = time.perf_counter()
     results: list[dict[str, Any]] = [{} for _ in cells]
 
+    cfg = get_config()
+    api_key = (cfg.get("gemini_api_key") or "").strip()
+    model = _normalize_gemini_model(cfg.get("gemini_model") or "gemini-3.5-flash-lite")
+
+    gemini_slots: dict[int, dict[str, Any]] = {}
+    ai_model_used = ""
+    slot_dims: dict[int, tuple[int, int]] = {}
+    if api_key and cells:
+        encoded_batch: list[tuple[int, bytes]] = []
+        for pos, c in enumerate(cells):
+            idx = int(c.get("index", pos))
+            tname = Path(str(c.get("thumb_name") or "")).name
+            p = tmp_path / tname
+            if not p.is_file():
+                continue
+            try:
+                raw_bytes = np.fromfile(str(p), dtype=np.uint8)
+                bgr = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+                if bgr is None or bgr.size == 0:
+                    continue
+                work = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE) if layout_rotate else bgr
+                oh, ow = work.shape[:2]
+                slot_dims[idx] = (ow, oh)
+                ok_enc, buf = cv2.imencode(".jpg", work, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+                if ok_enc:
+                    encoded_batch.append((idx, buf.tobytes()))
+            except Exception:
+                continue
+        if encoded_batch:
+            gemini_slots, ai_model_used = _call_gemini_polaroid_vision(api_key, model, encoded_batch, variant)
+
     def _job(pos: int, c: dict[str, Any]) -> None:
+        idx = int(c.get("index", pos))
+        g = gemini_slots.get(idx)
+        if g and idx in slot_dims:
+            try:
+                ow, oh = slot_dims[idx]
+                fw = max(1.0, float(c.get("frameW") or 100.0))
+                fh = max(1.0, float(c.get("frameH") or 120.0))
+                faces_n = max(0, int(g.get("faces") or 0))
+                # Never blindly rotate photos upside down or sideways; keep EXIF/layout orientation (rot=0)
+                rot_val = 0
+                is_text_design = bool(g.get("is_text_design"))
+                raw_box = g.get("box")
+                sbox = None
+                if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+                    ymin, xmin, ymax, xmax = [max(0.0, min(1.0, float(v) / 1000.0)) for v in raw_box]
+                    if xmax > xmin + 0.02 and ymax > ymin + 0.02:
+                        sbox = (xmin, ymin, xmax, ymax)
+                want_fit = is_text_design or bool(g.get("keep_full")) or str(g.get("mode") or "").lower() == "fit"
+                results[pos] = _compute_framing_from_upright(
+                    idx=idx,
+                    orig_w=ow,
+                    orig_h=oh,
+                    frame_w=fw,
+                    frame_h=fh,
+                    layout_rotate=layout_rotate,
+                    habits=habits,
+                    variant=variant,
+                    best_rot=rot_val,
+                    faces_count=faces_n,
+                    subject_box=sbox,
+                    box_is_face=faces_n > 0,
+                    prefer_mode="fit" if want_fit else "fill",
+                    source_tag=f"Gemini ({ai_model_used})",
+                    force_fit=is_text_design,
+                )
+                return
+            except Exception as exc:
+                log.warning("Gemini slot %s parse fallback to OpenCV: %s", pos, exc)
+
         tname = Path(str(c.get("thumb_name") or "")).name
         p = tmp_path / tname
         try:
@@ -3434,7 +3897,7 @@ def route_polaroid_analyze():
         except Exception as exc:
             log.warning("Polaroid analyze slot %s failed: %s", pos, exc)
             results[pos] = {
-                "index": int(c.get("index", pos)),
+                "index": idx,
                 "mode": "fill",
                 "rotation": 0,
                 "zoom": 1.0,
@@ -3452,8 +3915,10 @@ def route_polaroid_analyze():
     return jsonify({
         "ok": True,
         "layout_rotate": layout_rotate,
+        "ai_engine": f"gemini:{ai_model_used}" if ai_model_used else "opencv",
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         "placements": results,
+        "token_usage": get_token_usage_summary(),
     })
 
 

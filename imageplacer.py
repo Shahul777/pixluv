@@ -409,14 +409,26 @@ def _open_image(filepath: str) -> Image.Image:
             rgb = raw.postprocess(use_camera_wb=True)
         return Image.fromarray(rgb)
     return Image.open(filepath)
-def _fit_to_frame(img: Image.Image, frame_w: int, frame_h: int) -> Image.Image:
+def _fit_to_frame(img: Image.Image, frame_w: int, frame_h: int,
+                  blur_bg: bool = False) -> Image.Image:
     icc = img.info.get("icc_profile")
     img_w, img_h = img.size
     scale = min(frame_w / img_w, frame_h / img_h)
     new_w = round(img_w * scale)
     new_h = round(img_h * scale)
+    if blur_bg and (new_w < frame_w or new_h < frame_h):
+        # Ambilight / pillarbox blur: expand cover crop behind the fitted photo
+        background = _fill_frame(img.copy(), frame_w, frame_h, 0.5, 0.5, 1.0)
+        bw_small = max(64, round(frame_w * 0.35))
+        bh_small = max(64, round(frame_h * 0.35))
+        background = background.resize((bw_small, bh_small), Image.Resampling.BILINEAR)
+        blur_radius = max(10, round(min(frame_w, frame_h) * 0.018))
+        background = background.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+        background = background.resize((frame_w, frame_h), Image.Resampling.BICUBIC)
+        background = ImageEnhance.Brightness(background).enhance(0.90)
+    else:
+        background = Image.new("RGB", (frame_w, frame_h), (255, 255, 255))
     img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    background = Image.new("RGB", (frame_w, frame_h), (255, 255, 255))
     off_x = (frame_w - new_w) // 2
     off_y = (frame_h - new_h) // 2
     background.paste(img, (off_x, off_y))
@@ -462,7 +474,7 @@ def convert_to_cmyk_properly(img: Image.Image, apply_print_brightness: bool = Tr
 def process_image(filepath: str, out_path: str, layout: dict,
                   offset_x: float = 0.5, offset_y: float = 0.5,
                   mode: str = "fill", rotation: int = 0,
-                  zoom: float = 1.0) -> None:
+                  zoom: float = 1.0, blur: bool = False) -> None:
     img = _open_image(filepath)
     img = _apply_exif_orientation(img)
     img = _normalize_to_srgb(img)
@@ -480,7 +492,7 @@ def process_image(filepath: str, out_path: str, layout: dict,
             if rotation in (90, 180, 270):
                 img = img.rotate(-rotation, expand=True)
         if mode == "fit":
-            img = _fit_to_frame(img, layout["frame_w_px"], layout["frame_h_px"])
+            img = _fit_to_frame(img, layout["frame_w_px"], layout["frame_h_px"], blur_bg=bool(blur))
         else:
             fill_ox = offset_y
             fill_oy = 1.0 - offset_x
@@ -491,7 +503,7 @@ def process_image(filepath: str, out_path: str, layout: dict,
         if rotation in (90, 180, 270):
             img = img.rotate(-rotation, expand=True)
         if mode == "fit":
-            img = _fit_to_frame(img, layout["frame_w_px"], layout["frame_h_px"])
+            img = _fit_to_frame(img, layout["frame_w_px"], layout["frame_h_px"], blur_bg=bool(blur))
         else:
             img = _fill_frame(img, layout["frame_w_px"], layout["frame_h_px"],
                               offset_x, offset_y, zoom)
@@ -647,7 +659,8 @@ offsets: list[dict] | None = None) -> None:
                           off.get("x", 0.5), off.get("y", 0.5),
                           mode=off.get("mode", "fill"),
                           rotation=off.get("rotation", 0),
-                          zoom=off.get("zoom", 1.0))
+                          zoom=off.get("zoom", 1.0),
+                          blur=bool(off.get("blur", False)))
                 return tmp_path
             except Exception:
                 log.exception("Skipping corrupted image: %s", src)
@@ -733,10 +746,14 @@ def generate_poster_pdf(image_paths: list[str], output_path: str,
                 if rotation in (90, 180, 270):
                     img = img.rotate(-rotation, expand=True)
 
-                # Fill the entire 4x6 frame with user offsets
-                img = _fill_frame(img, POSTER_PX_W, POSTER_PX_H,
-                                  off.get("x", 0.5), off.get("y", 0.5),
-                                  off.get("zoom", 1.0))
+                # Fill the entire 4x6 frame with user offsets (or fit with optional Ambilight blur)
+                if off.get("mode") == "fit":
+                    img = _fit_to_frame(img, POSTER_PX_W, POSTER_PX_H,
+                                        blur_bg=bool(off.get("blur", False)))
+                else:
+                    img = _fill_frame(img, POSTER_PX_W, POSTER_PX_H,
+                                      off.get("x", 0.5), off.get("y", 0.5),
+                                      off.get("zoom", 1.0))
 
                 # Convert to CMYK
                 img = convert_to_cmyk_properly(img, apply_print_brightness=True)

@@ -1376,13 +1376,24 @@ def enqueue_single_order(
     )
 
 
+def _infer_ship_date_fallback(folder_path: str | Path) -> str:
+    try:
+        from wholesome_report import infer_date_from_base_folder
+        return infer_date_from_base_folder(folder_path) or ""
+    except Exception:
+        return ""
+
+
 def _bg_process_flipkart_labels(texts: list[str], output_folder: str | Path) -> None:
     by_oid_m, by_oid4_m = collect_mobiles_from_folder_tree(output_folder, "flipkart")
+    fallback_date = _infer_ship_date_fallback(output_folder)
     fk_records: list[dict[str, Any]] = []
     for qt in texts:
         rec = parse_flipkart_label_text(qt)
         if not rec:
             continue
+        if fallback_date and not rec.get("ship_date"):
+            rec["ship_date"] = fallback_date
         mob = by_oid_m.get(rec["order_id"]) or by_oid4_m.get(rec["oid4"]) or "-"
         if mob != "-":
             rec["mobile"] = mob
@@ -1464,7 +1475,10 @@ def _bg_process_amazon_label_pdf(label_pdf_path: str, output_folder: str) -> Non
         return
 
     by_oid_m, by_oid4_m = collect_mobiles_from_folder_tree(output_folder, "amazon")
+    fallback_date = _infer_ship_date_fallback(output_folder)
     for rec in parsed_records:
+        if fallback_date and not rec.get("ship_date"):
+            rec["ship_date"] = fallback_date
         mob = by_oid_m.get(rec["order_id"]) or by_oid4_m.get(rec["oid4"]) or "-"
         if mob != "-":
             rec["mobile"] = mob
