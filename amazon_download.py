@@ -2376,13 +2376,20 @@ def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
     # Record buyer + WhatsApp/Customisations mobile into Customer Tracking (non-blocking)
     try:
         import customer_tracking as _ct
+        from wholesome_report import infer_date_from_base_folder
         _tracked_mob = (wa_info.get("whatsapp_number") if wa_info else None) or details.get("custom_phone") or "-"
+        _tracked_ship_date = (
+            details.get("ship_date")
+            or details.get("ship_by_date")
+            or infer_date_from_base_folder(base_folder)
+            or ""
+        )
         _ct.enqueue_single_order(
             platform="amazon",
             order_id=order_id,
             buyer_name=buyer_name,
             mobile=_tracked_mob,
-            ship_date=details.get("ship_date") or details.get("ship_by_date") or "",
+            ship_date=_tracked_ship_date,
             purchase_date=details.get("purchase_date") or "",
             ship_by_date=details.get("ship_by_date") or "",
             deliver_by_date=details.get("deliver_by_date") or "",

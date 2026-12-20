@@ -55,7 +55,6 @@ _UI_ONLY_ACTIONS = {
     "open_shipping_labels",
     "open_find_pdf_by_image",
     "reset_base_modal",
-    "view_wholesome_report",
     "ct_toggle_import",
 }
 
@@ -312,6 +311,53 @@ def send_telegram_photo(chat_id: str | int, image_bytes: bytes, filename: str = 
         return False
 
 
+def send_telegram_document(chat_id: str | int, file_bytes: bytes, filename: str = "file.csv", caption: str = "") -> bool:
+    import copilot_ai
+
+    cfg = copilot_ai.get_config()
+    token = (cfg.get("telegram_bot_token") or "").strip()
+    if not token or not chat_id or not file_bytes:
+        return False
+
+    boundary = f"----PixLuvDocBoundary{uuid.uuid4().hex}"
+    mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    parts: list[bytes] = []
+
+    def _add_field(name: str, val: str) -> None:
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n".encode("utf-8")
+        )
+
+    _add_field("chat_id", str(chat_id))
+    if caption:
+        _add_field("caption", caption[:1000])
+    parts.append(
+        (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: {mime}\r\n\r\n"
+        ).encode("utf-8")
+        + file_bytes
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    url = f"https://api.telegram.org/bot{token}/sendDocument"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+            return bool(d.get("ok"))
+    except Exception as exc:
+        log.warning("Telegram sendDocument failed: %s", exc)
+        return False
+
+
 def broadcast_telegram(text: str, exclude_chat_id: str = "") -> int:
     import copilot_ai
 
@@ -411,6 +457,11 @@ def _auto_confirm_polaroid_preview(app_obj, task_id: str, preview: dict[str, Any
         ad = ar.get_json(silent=True) or {}
         if ar.status_code == 200 and ad.get("ok") and isinstance(ad.get("placements"), list):
             offsets = ad["placements"]
+            for p in offsets:
+                if isinstance(p, dict) and (
+                    p.get("mode") == "fit" or float(p.get("zoom", 1.0) or 1.0) < 1.0
+                ):
+                    p["blur"] = True
     except Exception as exc:
         log.warning("Headless polaroid analyze failed for %s: %s", task_id, exc)
 
@@ -490,6 +541,8 @@ def execute_action_server_side(
                 raise RuntimeError(str(final["error"]))
             return final
 
+        app_ctx = app_obj.app_context()
+        app_ctx.push()
         try:
             summary: dict[str, Any] = {}
             final_msg = f"Completed {label}"
@@ -645,7 +698,16 @@ def execute_action_server_side(
                 summary = copilot_ai.tool_create_shipping_labels(platform=plat, hint=hint)
                 if not summary.get("ok"):
                     raise RuntimeError(summary.get("error") or "Create shipping labels failed.")
-                final_msg = summary.get("message") or "Shipping labels created and placed."
+                parts_msg = []
+                created_map = summary.get("created") or {}
+                for plat_k in ("amazon", "flipkart"):
+                    info = created_map.get(plat_k)
+                    if info:
+                        parts_msg.append(
+                            f"{plat_k.title()}: {info.get('output_folder')}/label/{info.get('filename')} "
+                            f"({info.get('pages', 0)}p, {info.get('size_kb', 0)} KB)"
+                        )
+                final_msg = " | ".join(parts_msg) if parts_msg else (summary.get("message") or "Shipping labels created and placed.")
 
             elif action == "flipkart_process_csv":
                 summary = copilot_ai.tool_process_flipkart_local_csv(target)
@@ -743,6 +805,89 @@ def execute_action_server_side(
                                 filename=f"{oid4}_{idx}_p1.jpg",
                                 caption=f"Order #{oid4}: {m.get('filename')} ({m.get('pages', 1)} page(s))",
                             )
+            elif action == "view_wholesome_report":
+                wlow = hint.lower()
+                mode = "all" if "all time" in wlow else ("day" if ("today" in wlow or "single day" in wlow) else "month")
+                now_d = datetime.now()
+                qs = f"mode={mode}&date={now_d.strftime('%Y-%m-%d')}&month={now_d.strftime('%Y-%m')}"
+                r = client.get(f"/reports/wholesome/query?{qs}")
+                summary = r.get_json(silent=True) or {}
+                if r.status_code != 200 or summary.get("error"):
+                    raise RuntimeError(summary.get("error") or "Wholesome report query failed.")
+                tot = summary.get("totals") or {}
+                final_msg = (
+                    f"Wholesome Report ({mode}): {tot.get('days', 0)} day(s) | "
+                    f"Boards={tot.get('total_boards', 0)} (Amz {tot.get('amazon_boards', 0)}, FK {tot.get('flipkart_boards', 0)}) | "
+                    f"Orders={tot.get('total_orders', 0)} | Empty={tot.get('total_empty', 0)}"
+                )
+
+            elif action == "ct_refresh":
+                r1 = client.get("/customer-track/delivery-insights")
+                r2 = client.get("/customer-track/query?limit=5")
+                d1 = r1.get_json(silent=True) or {}
+                d2 = r2.get_json(silent=True) or {}
+                if r2.status_code != 200:
+                    raise RuntimeError(d2.get("error") or "Customer tracking query failed.")
+                summary = {"insights": d1, "total": d2.get("total", 0)}
+                final_msg = f"Customer Tracking refreshed: {d2.get('total', 0)} order record(s) in DB."
+
+            elif action == "ct_export_csv":
+                r = client.get("/customer-track/export-csv")
+                if r.status_code != 200:
+                    raise RuntimeError("Customer Tracking CSV export failed.")
+                fname = f"customer_track_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+                summary = {"filename": fname, "bytes": len(r.data)}
+                final_msg = f"Exported Customer Tracking CSV ({round(len(r.data) / 1024, 1)} KB)."
+                if chat_id:
+                    send_telegram_document(chat_id, r.data, filename=fname, caption="PixLuv Customer Tracking Export")
+
+            elif action == "flipkart_wa_report":
+                roots = copilot_ai._resolve_base_folders()
+                rep_file = None
+                for base_r in roots:
+                    for cand in (base_r / "ship-1-1-image" / "WhatsAppMediaReport.csv", base_r / "WhatsAppMediaReport.csv"):
+                        if cand.is_file():
+                            rep_file = cand
+                            break
+                    if rep_file:
+                        break
+                if not rep_file:
+                    raise RuntimeError("WhatsAppMediaReport.csv not found in Base Folder.")
+                raw_csv = rep_file.read_bytes()
+                summary = {"file": str(rep_file), "bytes": len(raw_csv)}
+                lines_cnt = max(0, len(raw_csv.decode("utf-8", errors="replace").splitlines()) - 1)
+                final_msg = f"WhatsAppMediaReport.csv: {lines_cnt} chat row(s)."
+                if chat_id:
+                    send_telegram_document(chat_id, raw_csv, filename=rep_file.name, caption=final_msg)
+
+            elif action == "ct_amz_launch_browser":
+                r = client.post("/customer-track/amz-scraper/launch-browser")
+                summary = r.get_json(silent=True) or {}
+                if r.status_code != 200 or not summary.get("ok"):
+                    raise RuntimeError(summary.get("error") or "Failed to launch Customer Tracking scraper browser.")
+                final_msg = summary.get("message") or "Customer Tracking scraper browser launched."
+
+            elif action == "ct_amz_start_scrape":
+                slow = hint.lower()
+                sec = "shipped" if re.search(r"pickup|mfn/shipped", slow) else "handover-done"
+                skip_m = "missing_dates" if re.search(r"missing.?date", slow) else ("complete" if re.search(r"missing.?mobile", slow) else ("none" if re.search(r"re.?scrape\s+all", slow) else "any"))
+                fin = _follow_task(
+                    "/customer-track/amz-scraper/start",
+                    {"section": sec, "skip_mode": skip_m},
+                    "/customer-track/amz-scraper/progress/",
+                )
+                summary = fin.get("result") or {}
+                final_msg = fin.get("detail") or f"Amazon Customer Tracking bulk scrape finished ({sec})."
+
+            elif action == "ct_amz_stop_scrape":
+                import amazon_ct_scraper
+                tid = getattr(amazon_ct_scraper, "_active_task", None)
+                if tid:
+                    client.post(f"/customer-track/amz-scraper/stop/{tid}")
+                    final_msg = f"Sent Stop signal to Customer Tracking scraper ({tid})."
+                else:
+                    final_msg = "No active Customer Tracking scrape task to stop."
+
             else:
                 final_msg = f"Action '{action}' is UI-only or not runnable headlessly."
 
@@ -774,6 +919,11 @@ def execute_action_server_side(
             append_remote_log(run_uid, f"FAILED ({elapsed}s): {err_str}", level="error")
             copilot_ai.record_process_timing(action, label, elapsed, folder=target, status="error", summary={"error": err_str})
             _notify_telegram_progress(chat_id, run_uid, f"[ERROR after {elapsed}s] {label}\n{err_str}", force=True)
+        finally:
+            try:
+                app_ctx.pop()
+            except Exception:
+                pass
 
     t = threading.Thread(target=_worker, daemon=True, name=f"remote-{run_uid}")
     _ACTIVE_TASK_THREADS[run_uid] = t
@@ -821,13 +971,51 @@ def _format_audit_text() -> str:
     return "\n".join(parts)
 
 
+def _save_telegram_upload_to_base(token: str, file_id: str, orig_name: str) -> dict[str, Any]:
+    """Download a Telegram document/zip/csv/pdf/photo directly into the active Base Folder."""
+    import copilot_ai
+
+    roots = copilot_ai._resolve_base_folders()
+    if not roots:
+        return {"ok": False, "error": "Base Folder is not configured yet in PixLuv."}
+    base_dir = Path(roots[0])
+    base_dir.mkdir(parents=True, exist_ok=True)
+
+    meta = _tg_call(token, "getFile", {"file_id": file_id}, timeout=20)
+    if not meta.get("ok") or not (meta.get("result") or {}).get("file_path"):
+        return {"ok": False, "error": str(meta.get("description") or "Telegram getFile failed")}
+
+    tg_rel_path = meta["result"]["file_path"]
+    dl_url = f"https://api.telegram.org/file/bot{token}/{urllib.parse.quote(tg_rel_path)}"
+    with urllib.request.urlopen(dl_url, timeout=90) as resp:
+        raw_bytes = resp.read()
+
+    raw_leaf = Path(orig_name or Path(tg_rel_path).name or f"upload_{int(time.time())}").name
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_leaf).strip() or f"upload_{int(time.time())}"
+    dest = base_dir / safe_name
+    replaced = dest.exists()
+    dest.write_bytes(raw_bytes)
+    log.info("Saved Telegram file upload -> %s (%d bytes)", dest, len(raw_bytes))
+    return {
+        "ok": True,
+        "path": str(dest),
+        "filename": safe_name,
+        "base_folder": str(base_dir),
+        "size_kb": round(len(raw_bytes) / 1024, 1),
+        "replaced": replaced,
+    }
+
+
 def handle_telegram_message(msg_obj: dict[str, Any]) -> None:
     import copilot_ai
 
     chat = msg_obj.get("chat") or {}
     chat_id = str(chat.get("id") or "").strip()
     text = (msg_obj.get("text") or msg_obj.get("caption") or "").strip()
-    if not chat_id or not text:
+    doc_obj = msg_obj.get("document") if isinstance(msg_obj.get("document"), dict) else None
+    photos = msg_obj.get("photo") if isinstance(msg_obj.get("photo"), list) else None
+    has_file = bool(doc_obj or photos)
+    if not chat_id or (not text and not has_file):
         return
 
     low = text.lower().strip()
@@ -844,6 +1032,39 @@ def handle_telegram_message(msg_obj: dict[str, Any]) -> None:
         )
         return
 
+    if has_file:
+        token = (cfg.get("telegram_bot_token") or "").strip()
+        if not token:
+            send_telegram_message(chat_id, "Telegram bot token missing.")
+            return
+        try:
+            if doc_obj:
+                fid = str(doc_obj.get("file_id") or "")
+                fname = str(doc_obj.get("file_name") or f"file_{int(time.time())}")
+            else:
+                best_p = photos[-1]
+                fid = str(best_p.get("file_id") or "")
+                fname = f"telegram_photo_{int(time.time())}.jpg"
+            saved = _save_telegram_upload_to_base(token, fid, fname)
+            if not saved.get("ok"):
+                send_telegram_message(chat_id, f"Could not save uploaded file: {saved.get('error')}")
+                return
+            note = " (updated existing file)" if saved.get("replaced") else ""
+            send_telegram_message(
+                chat_id,
+                f"Saved file to Base Folder{note}:\n{saved['path']}\n({saved['size_kb']} KB)",
+            )
+            try:
+                from db import log_activity
+                log_activity("telegram", "file_upload", f"{saved['filename']} -> {saved['base_folder']}")
+            except Exception:
+                pass
+        except Exception as exc:
+            send_telegram_message(chat_id, f"Failed saving uploaded file: {exc}")
+            return
+        if not text:
+            return
+
     if low.startswith("/start") or low.startswith("/help"):
         send_telegram_message(
             chat_id,
@@ -854,6 +1075,7 @@ def handle_telegram_message(msg_obj: dict[str, Any]) -> None:
             "/timings - Today's run timings\n"
             "/logs [run_uid] - Detailed task logs\n"
             "/myid - Show your Chat ID\n\n"
+            "Upload any CSV, PDF, ZIP, or image here to save it directly into your Base Folder (with optional caption command).\n\n"
             "Or send any command in plain English:\n"
             "- download amazon orders for Tuesday\n"
             "- extract images for flipkart\n"
@@ -902,12 +1124,20 @@ def handle_telegram_message(msg_obj: dict[str, Any]) -> None:
         send_telegram_message(chat_id, "\n".join(lines))
         return
 
-    # Natural language -> shared Copilot AI brain (Gemini + Local Engine)
-    res = copilot_ai.process_copilot_chat(
-        text,
-        context={"active_tab": "telegram", "auto_assistant": True},
-        prefix_tag="[Telegram]",
-    )
+    # Natural language -> shared Copilot AI brain (Gemini + Local Engine) inside Flask app_context
+    if _APP_REF is not None:
+        with _APP_REF.app_context():
+            res = copilot_ai.process_copilot_chat(
+                text,
+                context={"active_tab": "telegram", "auto_assistant": True},
+                prefix_tag="[Telegram]",
+            )
+    else:
+        res = copilot_ai.process_copilot_chat(
+            text,
+            context={"active_tab": "telegram", "auto_assistant": True},
+            prefix_tag="[Telegram]",
+        )
     reply = res.get("reply") or "Done."
     actions = res.get("actions") or []
     runnable = [a for a in actions if a and a.get("action") and a.get("action") not in _UI_ONLY_ACTIONS]

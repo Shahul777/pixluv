@@ -257,19 +257,137 @@ def _apply_exif_orientation(img: Image.Image) -> Image.Image:
         pass
     return img
 
+import threading
+
+_CMYK_PROFILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ISOcoated_v2_eci.icc")
+_CMS_LOCK = threading.Lock()
+_CMS_CACHE: dict = {}
+
+
+def _get_cms_resources() -> dict:
+    """Thread-safe lazy cache of ICC profiles and compiled LittleCMS transforms."""
+    if _CMS_CACHE.get("ready"):
+        return _CMS_CACHE
+    with _CMS_LOCK:
+        if _CMS_CACHE.get("ready"):
+            return _CMS_CACHE
+        p_srgb = ImageCms.createProfile("sRGB")
+        p_lab = ImageCms.createProfile("LAB")
+        bpc = ImageCms.Flags.BLACKPOINTCOMPENSATION
+        res: dict = {
+            "ready": True,
+            "srgb_profile": p_srgb,
+            "srgb_bytes": ImageCms.ImageCmsProfile(p_srgb).tobytes(),
+            "lab_profile": p_lab,
+            "t_srgb_lab": ImageCms.buildTransform(p_srgb, p_lab, "RGB", "LAB", renderingIntent=1, flags=bpc),
+            "t_lab_srgb": ImageCms.buildTransform(p_lab, p_srgb, "LAB", "RGB", renderingIntent=1, flags=bpc),
+            "cmyk_profile": None,
+            "t_srgb_cmyk": None,
+            "t_cmyk_srgb": None,
+        }
+        if os.path.exists(_CMYK_PROFILE_PATH):
+            try:
+                p_cmyk = ImageCms.getOpenProfile(_CMYK_PROFILE_PATH)
+                res["cmyk_profile"] = p_cmyk
+                res["t_srgb_cmyk"] = ImageCms.buildTransform(p_srgb, p_cmyk, "RGB", "CMYK", renderingIntent=1, flags=bpc)
+                res["t_cmyk_srgb"] = ImageCms.buildTransform(p_cmyk, p_srgb, "CMYK", "RGB", renderingIntent=1, flags=bpc)
+            except Exception as exc:
+                log.warning("Could not prebuild CMYK ICC transforms: %s", exc)
+        _CMS_CACHE.update(res)
+        return _CMS_CACHE
+
+
+def _normalize_to_srgb(img: Image.Image) -> Image.Image:
+    """Convert any customer upload (Display P3, AdobeRGB, CMYK, RGBA, Gray) cleanly into sRGB
+    using its embedded ICC profile BEFORE resize/crop/rotate/flatten strip or alter metadata."""
+    cms = _get_cms_resources()
+    srgb_prof = cms["srgb_profile"]
+    srgb_bytes = cms["srgb_bytes"]
+    bpc = ImageCms.Flags.BLACKPOINTCOMPENSATION
+    embedded_icc = img.info.get("icc_profile")
+
+    try:
+        # 1. Pre-converted CMYK customer image -> convert via its ICC (or ISOcoated) to sRGB
+        if img.mode == "CMYK":
+            if embedded_icc:
+                src_prof = ImageCms.ImageCmsProfile(io.BytesIO(embedded_icc))
+                out = ImageCms.profileToProfile(img, src_prof, srgb_prof, renderingIntent=1, outputMode="RGB", flags=bpc)
+            elif cms["t_cmyk_srgb"] is not None:
+                out = ImageCms.applyTransform(img, cms["t_cmyk_srgb"])
+            else:
+                out = img.convert("RGB")
+            out.info["icc_profile"] = srgb_bytes
+            return out
+
+        # 2. Images with transparency -> preserve wide-gamut RGB color before white matte composite
+        has_alpha = img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info)
+        if has_alpha:
+            rgba = img.convert("RGBA") if img.mode != "RGBA" else img
+            r, g, b, alpha = rgba.split()
+            rgb = Image.merge("RGB", (r, g, b))
+            if embedded_icc and embedded_icc != srgb_bytes:
+                try:
+                    src_prof = ImageCms.ImageCmsProfile(io.BytesIO(embedded_icc))
+                    rgb = ImageCms.profileToProfile(rgb, src_prof, srgb_prof, renderingIntent=1, outputMode="RGB", flags=bpc)
+                except Exception:
+                    pass
+            white = Image.new("RGB", rgb.size, (255, 255, 255))
+            white.paste(rgb, mask=alpha)
+            white.info["icc_profile"] = srgb_bytes
+            return white
+
+        # 3. Palette / Grayscale / 16-bit modes
+        if img.mode != "RGB":
+            if embedded_icc:
+                try:
+                    src_prof = ImageCms.ImageCmsProfile(io.BytesIO(embedded_icc))
+                    out = ImageCms.profileToProfile(img, src_prof, srgb_prof, renderingIntent=1, outputMode="RGB", flags=bpc)
+                    out.info["icc_profile"] = srgb_bytes
+                    return out
+                except Exception:
+                    pass
+            out = img.convert("RGB")
+            out.info["icc_profile"] = srgb_bytes
+            return out
+
+        # 4. RGB with non-sRGB embedded ICC profile (e.g., iPhone Display P3, Adobe RGB)
+        if embedded_icc and embedded_icc != srgb_bytes:
+            try:
+                src_prof = ImageCms.ImageCmsProfile(io.BytesIO(embedded_icc))
+                desc = (ImageCms.getProfileDescription(src_prof) or "").lower()
+                if "srgb" not in desc:
+                    out = ImageCms.profileToProfile(img, src_prof, srgb_prof, renderingIntent=1, outputMode="RGB", flags=bpc)
+                    out.info["icc_profile"] = srgb_bytes
+                    return out
+            except Exception as exc:
+                log.debug("Source ICC -> sRGB conversion skipped: %s", exc)
+
+        img.info["icc_profile"] = srgb_bytes
+        return img
+    except Exception as exc:
+        log.warning("Color normalization fallback for mode %s: %s", img.mode, exc)
+        out = img.convert("RGB") if img.mode != "RGB" else img.copy()
+        out.info["icc_profile"] = srgb_bytes
+        return out
+
+
 def _flatten_alpha(img: Image.Image) -> Image.Image:
+    icc = img.info.get("icc_profile")
     if img.mode in ("RGBA", "LA", "PA"):
         background = Image.new("RGB", img.size, (255, 255, 255))
         if img.mode == "RGBA":
             background.paste(img, mask=img.split()[3])
         else:
             background.paste(img.convert("RGBA"), mask=img.convert("RGBA").split()[3])
+        if icc:
+            background.info["icc_profile"] = icc
         return background
     return img
 def _fill_frame(img: Image.Image, frame_w: int, frame_h: int,
                 offset_x: float = 0.5, offset_y: float = 0.5,
                 zoom: float = 1.0) -> Image.Image:
     """Scale image to cover the frame, apply extra zoom, then crop."""
+    icc = img.info.get("icc_profile")
     img_w, img_h = img.size
     base_scale = max(frame_w / img_w, frame_h / img_h)
     scale = base_scale * max(1.0, zoom)
@@ -279,6 +397,8 @@ def _fill_frame(img: Image.Image, frame_w: int, frame_h: int,
     crop_x = round((new_w - frame_w) * max(0.0, min(1.0, offset_x)))
     crop_y = round((new_h - frame_h) * max(0.0, min(1.0, offset_y)))
     img = img.crop((crop_x, crop_y, crop_x + frame_w, crop_y + frame_h))
+    if icc:
+        img.info["icc_profile"] = icc
     return img
 
 
@@ -289,46 +409,60 @@ def _open_image(filepath: str) -> Image.Image:
             rgb = raw.postprocess(use_camera_wb=True)
         return Image.fromarray(rgb)
     return Image.open(filepath)
-def _fit_to_frame(img: Image.Image, frame_w: int, frame_h: int) -> Image.Image:
+def _fit_to_frame(img: Image.Image, frame_w: int, frame_h: int,
+                  blur_bg: bool = False) -> Image.Image:
+    icc = img.info.get("icc_profile")
     img_w, img_h = img.size
     scale = min(frame_w / img_w, frame_h / img_h)
     new_w = round(img_w * scale)
     new_h = round(img_h * scale)
+    if blur_bg and (new_w < frame_w or new_h < frame_h):
+        # Ambilight / pillarbox blur: expand cover crop behind the fitted photo
+        background = _fill_frame(img.copy(), frame_w, frame_h, 0.5, 0.5, 1.0)
+        bw_small = max(64, round(frame_w * 0.35))
+        bh_small = max(64, round(frame_h * 0.35))
+        background = background.resize((bw_small, bh_small), Image.Resampling.BILINEAR)
+        blur_radius = max(10, round(min(frame_w, frame_h) * 0.018))
+        background = background.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+        background = background.resize((frame_w, frame_h), Image.Resampling.BICUBIC)
+        background = ImageEnhance.Brightness(background).enhance(0.90)
+    else:
+        background = Image.new("RGB", (frame_w, frame_h), (255, 255, 255))
     img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    background = Image.new("RGB", (frame_w, frame_h), (255, 255, 255))
     off_x = (frame_w - new_w) // 2
     off_y = (frame_h - new_h) // 2
     background.paste(img, (off_x, off_y))
+    if icc:
+        background.info["icc_profile"] = icc
     return background
 
-def convert_to_cmyk_properly(img: Image.Image) -> Image.Image:
-    cmyk_profile_path = "ISOcoated_v2_eci.icc" 
+def convert_to_cmyk_properly(img: Image.Image, apply_print_brightness: bool = True) -> Image.Image:
+    cms = _get_cms_resources()
+    cmyk_profile_path = _CMYK_PROFILE_PATH
 
-    if os.path.exists(cmyk_profile_path):
+    if apply_print_brightness and img.mode == "RGB":
+        img = _brighten_photo(img)
+
+    if cms["t_srgb_cmyk"] is not None or os.path.exists(cmyk_profile_path):
         try:
-            import io
-            
-            # 1. Get the Input Profile (Source)
-            embedded_profile = img.info.get('icc_profile')
+            embedded_profile = img.info.get("icc_profile")
+            # Fast cached path when input is already sRGB-normalized
+            if cms["t_srgb_cmyk"] is not None and (not embedded_profile or embedded_profile == cms["srgb_bytes"]):
+                return ImageCms.applyTransform(img, cms["t_srgb_cmyk"])
+
             if embedded_profile:
                 source_profile = ImageCms.ImageCmsProfile(io.BytesIO(embedded_profile))
             else:
-                source_profile = ImageCms.createProfile("sRGB")
-            
-            # 2. Get the Output Profile (Destination)
-            target_profile = ImageCms.getOpenProfile(cmyk_profile_path)
-            
-            
+                source_profile = cms["srgb_profile"]
+            target_profile = cms["cmyk_profile"] or ImageCms.getOpenProfile(cmyk_profile_path)
             return ImageCms.profileToProfile(
                 img,
                 source_profile,
                 target_profile,
-                renderingIntent=1,  # Relative Colorimetric
+                renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
                 outputMode="CMYK",
-		flags=8192
-                   
+                flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
             )
-            
         except Exception as e:
             log.error(f"ICC Profile conversion failed: {e}. Falling back to naive conversion.")
             return img.convert("CMYK")
@@ -340,15 +474,13 @@ def convert_to_cmyk_properly(img: Image.Image) -> Image.Image:
 def process_image(filepath: str, out_path: str, layout: dict,
                   offset_x: float = 0.5, offset_y: float = 0.5,
                   mode: str = "fill", rotation: int = 0,
-                  zoom: float = 1.0) -> None:
-    # img = Image.open(filepath)
+                  zoom: float = 1.0, blur: bool = False) -> None:
     img = _open_image(filepath)
     img = _apply_exif_orientation(img)
-    img = _flatten_alpha(img)
-    if img.mode != "RGB":
-        img = img.convert("RGB")
+    img = _normalize_to_srgb(img)
     # User-requested clockwise rotation (0, 90, 180, 270)
     rotation = int(rotation) % 360 if rotation else 0
+    srgb_icc = img.info.get("icc_profile")
 
     if layout["rotate"]:
         w, h = img.size
@@ -360,7 +492,7 @@ def process_image(filepath: str, out_path: str, layout: dict,
             if rotation in (90, 180, 270):
                 img = img.rotate(-rotation, expand=True)
         if mode == "fit":
-            img = _fit_to_frame(img, layout["frame_w_px"], layout["frame_h_px"])
+            img = _fit_to_frame(img, layout["frame_w_px"], layout["frame_h_px"], blur_bg=bool(blur))
         else:
             fill_ox = offset_y
             fill_oy = 1.0 - offset_x
@@ -371,18 +503,16 @@ def process_image(filepath: str, out_path: str, layout: dict,
         if rotation in (90, 180, 270):
             img = img.rotate(-rotation, expand=True)
         if mode == "fit":
-            img = _fit_to_frame(img, layout["frame_w_px"], layout["frame_h_px"])
+            img = _fit_to_frame(img, layout["frame_w_px"], layout["frame_h_px"], blur_bg=bool(blur))
         else:
             img = _fill_frame(img, layout["frame_w_px"], layout["frame_h_px"],
                               offset_x, offset_y, zoom)
-        
- 
-    # ------------------------------
-    #img = enhancer.enhance(1.08)
-    #img = _brighten_photo(img)
-    img = convert_to_cmyk_properly(img)
-    # img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3))
-    img.save(out_path, "JPEG", quality=JPEG_QUALITY)
+
+    if srgb_icc and "icc_profile" not in img.info:
+        img.info["icc_profile"] = srgb_icc
+
+    img = convert_to_cmyk_properly(img, apply_print_brightness=True)
+    img.save(out_path, "JPEG", quality=JPEG_QUALITY, subsampling=0)
 
 def _create_placeholder(out_path: str, layout: dict) -> None:
     fw, fh = layout["frame_w_px"], layout["frame_h_px"]
@@ -390,45 +520,80 @@ def _create_placeholder(out_path: str, layout: dict) -> None:
         img = Image.new("RGB", (fh, fw), (230, 230, 230))
     else:
         img = Image.new("RGB", (fw, fh), (230, 230, 230))
-    img = img.convert("CMYK")
+    img = convert_to_cmyk_properly(img, apply_print_brightness=False)
     img.save(out_path, "JPEG", quality=JPEG_QUALITY)
 PHOTO_BRIGHTNEN_ENABLED       = True
-PHOTO_BRIGHTNESS_BOOST        = 1.08    # +8% overall brightness
-PHOTO_SATURATION_BOOST        = 1.12    # +12% saturation ("pop")
-PHOTO_CONTRAST_BOOST          = 1.06    # +6% contrast
-PHOTO_DARK_MEAN_THRESHOLD     = 120     # mean luminance (0-255) below which gamma-lift kicks in
-PHOTO_DARK_GAMMA              = 0.80    # <1 brightens midtones; smaller = stronger lift
+PHOTO_BASE_SHADOW_LIFT_L      = 1.5     # Gentle black-crush protection (~1.5 L*) for already-bright prints
+PHOTO_DARK_SHADOW_EXTRA_L     = 10.5    # Max additional shadow/midtone L* lift for underexposed phone photos
 
 
 def _brighten_photo(img: Image.Image) -> Image.Image:
-    """Adaptive brightness / tone pass for print output."""
+    """Hue-preserving, zero-contrast-distortion CIE L*a*b* lightness pass for print output.
+
+    Why CIE L* only:
+    - Does NOT touch contrast or saturation (prevents reddish cast on warm/skin tones).
+    - Leaves a* and b* chrominance channels untouched so hues remain exact.
+    - Leaves bright/already-well-exposed highlights untouched (pure whites stay CMYK 0,0,0,0).
+    - Lifts only genuine dark/underexposed shadows & dim midtones out of coated-paper ink crush.
+    """
     if not PHOTO_BRIGHTNEN_ENABLED or img.mode != "RGB":
         return img
     try:
-        try:
-            img = ImageOps.autocontrast(img, cutoff=(0.5, 0.0), preserve_tone=True)
-        except TypeError:
-            img = ImageOps.autocontrast(img, cutoff=1)
-        
-        try:
-            mean_lum = ImageStat.Stat(img.convert("L")).mean[0]
-        except Exception:
-            mean_lum = 128.0
-            
-        if mean_lum < PHOTO_DARK_MEAN_THRESHOLD:
-            darkness = (PHOTO_DARK_MEAN_THRESHOLD - mean_lum) / PHOTO_DARK_MEAN_THRESHOLD
-            gamma = 1.0 - (1.0 - PHOTO_DARK_GAMMA) * min(1.0, max(0.0, darkness))
-            inv = 1.0 / gamma
-            lut = [min(255, int(round(((i / 255.0) ** inv) * 255))) for i in range(256)]
-            img = img.point(lut * 3)
+        import numpy as np
 
-        if PHOTO_BRIGHTNESS_BOOST != 1.0:
-            img = ImageEnhance.Brightness(img).enhance(PHOTO_BRIGHTNESS_BOOST)
-        if PHOTO_CONTRAST_BOOST != 1.0:
-            img = ImageEnhance.Contrast(img).enhance(PHOTO_CONTRAST_BOOST)
-        if PHOTO_SATURATION_BOOST != 1.0:
-            img = ImageEnhance.Color(img).enhance(PHOTO_SATURATION_BOOST)
-        return img
+        cms = _get_cms_resources()
+        lab_img = ImageCms.applyTransform(img, cms["t_srgb_lab"])
+        lab_arr = np.array(lab_img, dtype=np.uint8)
+        l_chan = lab_arr[:, :, 0]
+
+        # Sample at ~160px grid so stats take <0.3ms regardless of megapixels
+        step = max(1, min(lab_arr.shape[0], lab_arr.shape[1]) // 160)
+        l_pct_sample = l_chan[::step, ::step].astype(np.float32) * (100.0 / 255.0)
+        mean_l = float(l_pct_sample.mean())
+        p25_l = float(np.percentile(l_pct_sample, 25))
+        p50_l = float(np.percentile(l_pct_sample, 50))
+        p75_l = float(np.percentile(l_pct_sample, 75))
+        p90_l = float(np.percentile(l_pct_sample, 90))
+
+        underexp_score = (
+            max(0.0, (50.0 - p50_l) / 28.0) * 0.50
+            + max(0.0, (64.0 - p75_l) / 30.0) * 0.30
+            + max(0.0, (52.0 - mean_l) / 28.0) * 0.30
+        )
+        # Guard against high-contrast dark-backdrop shots (concert/flash portrait) turning gray
+        if p90_l >= 62.0 and (p90_l - p25_l) >= 44.0:
+            underexp_score = min(underexp_score, 0.35)
+        underexp_score = min(1.0, max(0.0, underexp_score))
+
+        strength_l = PHOTO_BASE_SHADOW_LIFT_L + PHOTO_DARK_SHADOW_EXTRA_L * underexp_score
+        hi_lock = 60.0 if underexp_score < 0.2 else 82.0
+
+        l_axis = np.arange(256, dtype=np.float32) * (100.0 / 255.0)
+        t = np.clip(l_axis / hi_lock, 0.0, 1.0)
+        # Anchor pure black (t=0 -> 0) and highlights (t=1 -> 0), peak smoothly in lower midtones
+        shape = np.power(t, 0.90) * np.power(1.0 - t, 2.3)
+        max_s = float(shape.max()) or 1.0
+        delta_l = strength_l * (shape / max_s)
+        lut = np.clip(np.rint((l_axis + delta_l) * (255.0 / 100.0)), 0, 255).astype(np.uint8)
+        lut[255] = 255
+
+        new_l = lut[l_chan]
+        changed = new_l != l_chan
+        if not np.any(changed):
+            return img
+
+        out_lab = lab_arr.copy()
+        out_lab[:, :, 0] = new_l
+        lifted_rgb = np.array(
+            ImageCms.applyTransform(Image.fromarray(out_lab, mode="LAB"), cms["t_lab_srgb"]),
+            dtype=np.uint8,
+        )
+        orig_rgb = np.array(img, dtype=np.uint8)
+        # Preserve exact original RGB for unadjusted highlights & pure whites (avoids 8-bit Lab rounding)
+        merged_rgb = np.where(changed[:, :, None], lifted_rgb, orig_rgb)
+        out_img = Image.fromarray(merged_rgb, mode="RGB")
+        out_img.info["icc_profile"] = cms["srgb_bytes"]
+        return out_img
     except Exception:
         log.exception("Brightness pass failed; using original image")
         return img
@@ -494,7 +659,8 @@ offsets: list[dict] | None = None) -> None:
                           off.get("x", 0.5), off.get("y", 0.5),
                           mode=off.get("mode", "fill"),
                           rotation=off.get("rotation", 0),
-                          zoom=off.get("zoom", 1.0))
+                          zoom=off.get("zoom", 1.0),
+                          blur=bool(off.get("blur", False)))
                 return tmp_path
             except Exception:
                 log.exception("Skipping corrupted image: %s", src)
@@ -569,11 +735,9 @@ def generate_poster_pdf(image_paths: list[str], output_path: str,
 
         for idx, src in enumerate(image_paths):
             try:
-                img = Image.open(src)
+                img = _open_image(src)
                 img = _apply_exif_orientation(img)
-                img = _flatten_alpha(img)
-                if img.mode != "RGB":
-                    img = img.convert("RGB")
+                img = _normalize_to_srgb(img)
 
                 off = (offsets[idx] if offsets and idx < len(offsets)
                        else {"x": 0.5, "y": 0.5, "zoom": 1.0, "rotation": 0})
@@ -582,16 +746,20 @@ def generate_poster_pdf(image_paths: list[str], output_path: str,
                 if rotation in (90, 180, 270):
                     img = img.rotate(-rotation, expand=True)
 
-                # Fill the entire 4x6 frame with user offsets
-                img = _fill_frame(img, POSTER_PX_W, POSTER_PX_H,
-                                  off.get("x", 0.5), off.get("y", 0.5),
-                                  off.get("zoom", 1.0))
+                # Fill the entire 4x6 frame with user offsets (or fit with optional Ambilight blur)
+                if off.get("mode") == "fit":
+                    img = _fit_to_frame(img, POSTER_PX_W, POSTER_PX_H,
+                                        blur_bg=bool(off.get("blur", False)))
+                else:
+                    img = _fill_frame(img, POSTER_PX_W, POSTER_PX_H,
+                                      off.get("x", 0.5), off.get("y", 0.5),
+                                      off.get("zoom", 1.0))
 
                 # Convert to CMYK
-                img = convert_to_cmyk_properly(img)
+                img = convert_to_cmyk_properly(img, apply_print_brightness=True)
 
                 tmp_path = os.path.join(tmp_dir, f"poster_{idx:04d}.jpg")
-                img.save(tmp_path, "JPEG", quality=JPEG_QUALITY)
+                img.save(tmp_path, "JPEG", quality=JPEG_QUALITY, subsampling=0)
                 tmp_files.append(tmp_path)
 
                 # Draw image filling the entire page (no margins)
