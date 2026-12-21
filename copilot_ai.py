@@ -3055,6 +3055,64 @@ def _rotate_norm_box_cw(box: tuple[float, float, float, float], rot_cw: int) -> 
     return (x0, y0, x1, y1)
 
 
+def _detect_solid_border_crop(bgr: Any) -> tuple[float, float, float, float] | None:
+    """Detect thick uniform black/white letterbox or pillarbox bars around an image.
+
+    Returns normalized (cx0, cy0, cx1, cy1) of the inner main photo, or None if no
+    significant solid border (>= 4% of width/height) is found.
+    """
+    import cv2
+    import numpy as np
+
+    if bgr is None or getattr(bgr, "size", 0) == 0:
+        return None
+    h, w = bgr.shape[:2]
+    if h < 20 or w < 20:
+        return None
+
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if len(bgr.shape) == 3 else bgr
+
+    def _is_solid(means, stds) -> Any:
+        return (stds < 9.0) & ((means < 24.0) | (means > 240.0))
+
+    row_mean = gray.mean(axis=1)
+    row_std = gray.std(axis=1)
+    col_mean = gray.mean(axis=0)
+    col_std = gray.std(axis=0)
+
+    solid_rows = _is_solid(row_mean, row_std)
+    solid_cols = _is_solid(col_mean, col_std)
+
+    top = 0
+    while top < h and solid_rows[top]:
+        top += 1
+    bottom = h - 1
+    while bottom > top and solid_rows[bottom]:
+        bottom -= 1
+    left = 0
+    while left < w and solid_cols[left]:
+        left += 1
+    right = w - 1
+    while right > left and solid_cols[right]:
+        right -= 1
+
+    min_bar_y = max(3, int(h * 0.04))
+    min_bar_x = max(3, int(w * 0.04))
+    has_y = top >= min_bar_y or (h - 1 - bottom) >= min_bar_y
+    has_x = left >= min_bar_x or (w - 1 - right) >= min_bar_x
+    if not (has_x or has_y):
+        return None
+
+    cx0 = (left / float(w)) if left >= min_bar_x else 0.0
+    cx1 = ((right + 1) / float(w)) if (w - 1 - right) >= min_bar_x else 1.0
+    cy0 = (top / float(h)) if top >= min_bar_y else 0.0
+    cy1 = ((bottom + 1) / float(h)) if (h - 1 - bottom) >= min_bar_y else 1.0
+
+    if (cx1 - cx0) < 0.20 or (cy1 - cy0) < 0.20:
+        return None
+    return (cx0, cy0, cx1, cy1)
+
+
 def _compute_framing_from_upright(
     idx: int,
     orig_w: int,
@@ -3072,6 +3130,7 @@ def _compute_framing_from_upright(
     gray_fallback: Any = None,
     source_tag: str = "OpenCV",
     force_fit: bool = False,
+    content_box: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
     """Shared Polaroid framing solver producing exact (mode, rotation, zoom, dom_x, dom_y)."""
     import cv2
@@ -3108,7 +3167,42 @@ def _compute_framing_from_upright(
     uy = 0.32
     reason = f"{source_tag}: upper-center FILL"
 
-    if force_fit:
+    if content_box is not None:
+        cbx0, cby0, cbx1, cby1 = _rotate_norm_box_cw(content_box, rot)
+        cb_px_w = (cbx1 - cbx0) * float(w)
+        cb_px_h = (cby1 - cby0) * float(h)
+        # If the inner photo inside a portrait screenshot is landscape on a rotated Polaroid sheet,
+        # turn it 270° CW (-90°) just like imageplacer does for landscape photos so it fills without cropping sides.
+        if layout_rotate and rot == 0 and cb_px_w > cb_px_h * 1.15:
+            rot = 270
+            w, h = h, w
+            upright_fill_scale = max(upright_frm_w / max(1.0, float(w)), upright_frm_h / max(1.0, float(h)))
+            upright_fit_scale = min(upright_frm_w / max(1.0, float(w)), upright_frm_h / max(1.0, float(h)))
+            true_min_zoom = round(max(0.25, min(1.0, upright_fit_scale / max(1e-5, upright_fill_scale))), 2)
+            cbx0, cby0, cbx1, cby1 = _rotate_norm_box_cw(content_box, rot)
+        vx1, vy1 = _vis_window(1.0)
+        cw = max(0.1, cbx1 - cbx0)
+        ch = max(0.1, cby1 - cby0)
+        needed_z = max(1.0, vx1 / cw, vy1 / ch) * 1.02
+        zoom = round(min(3.0, needed_z), 2)
+        mode = "fill"
+        vx_z, vy_z = _vis_window(zoom)
+        if subject_box is not None:
+            fx0, fy0, fx1, fy1 = _rotate_norm_box_cw(subject_box, rot)
+            scx = max(cbx0, min(cbx1, 0.5 * (fx0 + fx1)))
+            scy = max(cby0, min(cby1, 0.5 * (fy0 + fy1)))
+        else:
+            scx = 0.5 * (cbx0 + cbx1)
+            scy = 0.5 * (cby0 + cby1)
+        ux = (scx - 0.5 * vx_z) / max(1e-5, 1.0 - vx_z) if vx_z < 0.998 else 0.5
+        uy = (scy - 0.5 * vy_z) / max(1e-5, 1.0 - vy_z) if vy_z < 0.998 else 0.5
+        # Clamp crop window strictly inside inner content_box so black/solid borders stay off-frame
+        if vx_z < 0.998:
+            ux = max(cbx0 / (1.0 - vx_z), min((cbx1 - vx_z) / (1.0 - vx_z), ux))
+        if vy_z < 0.998:
+            uy = max(cby0 / (1.0 - vy_z), min((cby1 - vy_z) / (1.0 - vy_z), uy))
+        reason = f"{source_tag}: border-cropped FILL (zoom {zoom}x)"
+    elif force_fit:
         mode = "fit"
         zoom = true_min_zoom
         ux = 0.5
@@ -3276,6 +3370,7 @@ def _analyze_single_preview_slot(
             # Map back from best_rot -> upright work so shared solver can rotate cleanly once
             subject_box = _rotate_norm_box_cw((fx0, fy0, fx1, fy1), (360 - best_rot) % 360)
 
+    cbox = _detect_solid_border_crop(work)
     return _compute_framing_from_upright(
         idx=idx,
         orig_w=orig_w,
@@ -3291,6 +3386,7 @@ def _analyze_single_preview_slot(
         box_is_face=bool(faces),
         gray_fallback=best_gray,
         source_tag="OpenCV",
+        content_box=cbox,
     )
 
 
@@ -3299,23 +3395,26 @@ def _call_gemini_polaroid_vision(
     model: str,
     slot_images: list[tuple[int, bytes]],
     variant: str,
-) -> tuple[dict[int, dict[str, Any]], str]:
-    """Send all upright board slot thumbnails in one Gemini Vision call and record token usage."""
+) -> tuple[dict[int, dict[str, Any]], str, str]:
+    """Send all upright board slot thumbnails in one Gemini Vision call and record token usage.
+    Returns (slots_by_idx, model_used, llm_error_detail)."""
     if not slot_images or not api_key:
-        return {}, ""
+        return {}, "", ""
 
     prompt = (
         f"You are an expert Polaroid photo editor framing {len(slot_images)} photos for {variant.upper()} prints.\n"
-        "For EACH [Slot i], inspect all faces/people, subject framing, and any wording/designs:\n"
+        "For EACH [Slot i], inspect all faces/people, subject framing, any wording/designs, and any screenshot/border chrome:\n"
         "1. faces: integer count of visible human faces (0 if none).\n"
         "2. box: [ymin, xmin, ymax, xmax] on a 0..1000 scale enclosing ALL visible faces/heads (eyes + forehead + hair) "
         "or the main hero subject if no face is visible.\n"
-        "3. is_text_design: true if the image contains wording, quotes, typography, vision-board labels, poster/card graphics, "
-        "collage with text/frames, infographic, chart, certificate, or decorative design elements near edges where FILL cropping would cut letters or design content; "
-        "false for normal camera photos/portraits/scenery without important edge wording.\n"
-        "4. keep_full: true if is_text_design=true, OR if cropping to FILL would slice off any face, head, or critical top/bottom subject; "
-        "false for normal portraits/couples/selfies so they print cleanly in borderless FILL mode.\n\n"
-        'Return ONLY valid JSON: {"slots": [{"i": 0, "faces": 2, "is_text_design": false, "box": [80, 260, 420, 680], "keep_full": false}]}'
+        "3. photo_box: [ymin, xmin, ymax, xmax] (0..1000) ONLY if this image is a mobile gallery / browser / social-media screenshot "
+        "(e.g. phone status bar, back arrow, Share/Edit/Bin buttons, Android nav bar, Facebook/Instagram UI, or thick black/white letterbox bars) "
+        "wrapping an inner photo — return the tight box of the INNER PHOTO ONLY excluding all UI bars and borders; otherwise null.\n"
+        "4. is_text_design: true if the main photo itself is a quote, typography, vision-board, poster/card design, infographic, certificate, or collage with text/frames where FILL cropping would cut words/design; "
+        "false for normal camera photos/portraits/scenery (and false for phone screenshot UI text when photo_box is set).\n"
+        "5. keep_full: true if is_text_design=true, OR if cropping to FILL would slice off any face, head, or critical top/bottom subject; "
+        "false for normal portraits/couples/selfies (and false when photo_box is set so we zoom past screenshot borders).\n\n"
+        'Return ONLY valid JSON: {"slots": [{"i": 0, "faces": 2, "is_text_design": false, "photo_box": null, "box": [80, 260, 420, 680], "keep_full": false}]}'
     )
 
 
@@ -3341,6 +3440,7 @@ def _call_gemini_polaroid_vision(
         },
     }).encode("utf-8")
 
+    errors_seen: list[str] = []
     for i, m_name in enumerate(models_to_try):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={api_key}"
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
@@ -3360,20 +3460,32 @@ def _call_gemini_polaroid_vision(
                         by_idx[int(s["i"])] = s
                     except (TypeError, ValueError):
                         pass
-            return by_idx, m_name
+            failover_note = f"Failover after {'; '.join(errors_seen)}" if errors_seen else ""
+            return by_idx, m_name, failover_note
         except urllib.error.HTTPError as he:
-            log.warning("Gemini Polaroid Vision (%s) HTTP %s", m_name, he.code)
+            reason_txt = ""
+            try:
+                ebody = he.read().decode("utf-8", errors="replace")
+                ej = json.loads(ebody)
+                reason_txt = str(((ej.get("error") or {}).get("message") or ""))[:140]
+            except Exception:
+                reason_txt = str(getattr(he, "reason", "") or "")
+            err_entry = f"{m_name}: HTTP {he.code}" + (f" ({reason_txt})" if reason_txt else "")
+            errors_seen.append(err_entry)
+            log.warning("Gemini Polaroid Vision (%s) HTTP %s: %s", m_name, he.code, reason_txt)
             if he.code in (404, 429, 500, 503) and i + 1 < len(models_to_try):
                 time.sleep(0.35)
                 continue
-            return {}, ""
+            return {}, "", " | ".join(errors_seen)
         except Exception as exc:
+            err_entry = f"{m_name}: {str(exc)[:140]}"
+            errors_seen.append(err_entry)
             log.warning("Gemini Polaroid Vision (%s) failed: %s", m_name, exc)
             if i + 1 < len(models_to_try):
                 time.sleep(0.35)
                 continue
-            return {}, ""
-    return {}, ""
+            return {}, "", " | ".join(errors_seen)
+    return {}, "", " | ".join(errors_seen)
 
 
 def _load_habit_lookup() -> dict[str, dict[str, Any]]:
@@ -3825,7 +3937,9 @@ def route_polaroid_analyze():
 
     gemini_slots: dict[int, dict[str, Any]] = {}
     ai_model_used = ""
+    llm_error = ""
     slot_dims: dict[int, tuple[int, int]] = {}
+    slot_cbxs: dict[int, tuple[float, float, float, float] | None] = {}
     if api_key and cells:
         encoded_batch: list[tuple[int, bytes]] = []
         for pos, c in enumerate(cells):
@@ -3842,13 +3956,14 @@ def route_polaroid_analyze():
                 work = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE) if layout_rotate else bgr
                 oh, ow = work.shape[:2]
                 slot_dims[idx] = (ow, oh)
+                slot_cbxs[idx] = _detect_solid_border_crop(work)
                 ok_enc, buf = cv2.imencode(".jpg", work, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
                 if ok_enc:
                     encoded_batch.append((idx, buf.tobytes()))
             except Exception:
                 continue
         if encoded_batch:
-            gemini_slots, ai_model_used = _call_gemini_polaroid_vision(api_key, model, encoded_batch, variant)
+            gemini_slots, ai_model_used, llm_error = _call_gemini_polaroid_vision(api_key, model, encoded_batch, variant)
 
     def _job(pos: int, c: dict[str, Any]) -> None:
         idx = int(c.get("index", pos))
@@ -3868,7 +3983,16 @@ def route_polaroid_analyze():
                     ymin, xmin, ymax, xmax = [max(0.0, min(1.0, float(v) / 1000.0)) for v in raw_box]
                     if xmax > xmin + 0.02 and ymax > ymin + 0.02:
                         sbox = (xmin, ymin, xmax, ymax)
-                want_fit = is_text_design or bool(g.get("keep_full")) or str(g.get("mode") or "").lower() == "fit"
+                raw_pbox = g.get("photo_box")
+                pbox = None
+                if isinstance(raw_pbox, (list, tuple)) and len(raw_pbox) == 4:
+                    py0, px0, py1, px1 = [max(0.0, min(1.0, float(v) / 1000.0)) for v in raw_pbox]
+                    if (px1 - px0) >= 0.28 and (py1 - py0) >= 0.28 and (px0 > 0.03 or py0 > 0.03 or px1 < 0.97 or py1 < 0.97):
+                        pbox = (px0, py0, px1, py1)
+                cbox_final = pbox or slot_cbxs.get(idx)
+                if pbox is not None:
+                    is_text_design = False
+                want_fit = (not cbox_final) and (is_text_design or bool(g.get("keep_full")) or str(g.get("mode") or "").lower() == "fit")
                 results[pos] = _compute_framing_from_upright(
                     idx=idx,
                     orig_w=ow,
@@ -3884,7 +4008,8 @@ def route_polaroid_analyze():
                     box_is_face=faces_n > 0,
                     prefer_mode="fit" if want_fit else "fill",
                     source_tag=f"Gemini ({ai_model_used})",
-                    force_fit=is_text_design,
+                    force_fit=is_text_design and (cbox_final is None),
+                    content_box=cbox_final,
                 )
                 return
             except Exception as exc:
@@ -3912,11 +4037,55 @@ def route_polaroid_analyze():
         for f in futures:
             f.result()
 
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    ai_engine = f"gemini:{ai_model_used}" if ai_model_used else "opencv"
+    board_label = str(pv_entry.get("label") or pv_entry.get("order_name") or layout_name or "Polaroid Board")
+    faces_total = sum(int(r.get("faces") or 0) for r in results)
+    fits_total = sum(1 for r in results if r.get("mode") == "fit")
+    border_crops = sum(1 for r in results if "border-cropped" in str(r.get("reason") or "").lower())
+
+    if llm_error and not ai_model_used:
+        chat_message = (
+            f"⚠ **AI Place LLM Error** on `{board_label}` ({variant.upper()}):\n"
+            f"- **Connection Error**: `{llm_error}`\n"
+            f"- **Fallback**: OpenCV framed **{len(results)}** slot(s) ({faces_total} face(s), {fits_total} fit) in `{elapsed_ms}ms`."
+        )
+        hist_engine = "polaroid-ai-error"
+    else:
+        eng_display = f"Gemini Vision (`{ai_model_used}`)" if ai_model_used else "OpenCV (no Gemini key)"
+        extra_bits = [f"{faces_total} face(s)", f"{fits_total} fit"]
+        if border_crops:
+            extra_bits.append(f"{border_crops} border-cropped")
+        chat_message = (
+            f"✨ **AI Placed** `{board_label}` ({variant.upper()}) via **{eng_display}** — "
+            f"**{len(results)}** slot(s): {', '.join(extra_bits)} (`{elapsed_ms}ms`)."
+        )
+        if llm_error:
+            chat_message += f"\n> *Note: {llm_error}*"
+        hist_engine = ai_engine
+
+    try:
+        init_memory_db()
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with _MEM_LOCK:
+            with _connect_mem() as conn:
+                conn.execute(
+                    "INSERT INTO chat_history(role, content, engine, actions_json, created_at) VALUES ('assistant', ?, ?, '[]', ?)",
+                    (chat_message, hist_engine, now_ts),
+                )
+                conn.commit()
+    except Exception as exc:
+        log.debug("Could not persist Polaroid AI chat message: %s", exc)
+
     return jsonify({
         "ok": True,
         "layout_rotate": layout_rotate,
-        "ai_engine": f"gemini:{ai_model_used}" if ai_model_used else "opencv",
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        "ai_engine": ai_engine,
+        "board_label": board_label,
+        "llm_error": llm_error if not ai_model_used else "",
+        "llm_warning": llm_error if ai_model_used else "",
+        "chat_message": chat_message,
+        "elapsed_ms": elapsed_ms,
         "placements": results,
         "token_usage": get_token_usage_summary(),
     })

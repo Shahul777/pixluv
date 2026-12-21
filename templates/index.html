@@ -11627,7 +11627,13 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
           (rotsTotal ? (', ' + rotsTotal + ' rot') : '') +
           (fitsTotal ? (', ' + fitsTotal + ' fit') : '') +
           ' (' + d.elapsed_ms + 'ms)';
-        _setPolaroidAiStatus(summary, false);
+        if (d.llm_error) {
+          _setPolaroidAiStatus('LLM Error (' + d.llm_error + ') — fallback: ' + summary, true);
+          appendMessage('assistant', d.chat_message || ('AI Place LLM Error: ' + d.llm_error + ' | Fallback: ' + summary), 'error');
+        } else {
+          _setPolaroidAiStatus(summary, false);
+          appendMessage('assistant', d.chat_message || summary, d.ai_engine || 'polaroid-ai');
+        }
         var willSave = !!(autoSave && (st.queueAuto || st.autoAssistant));
         if (willSave && bridge.isOpen()) {
           setTimeout(function () {
@@ -11639,7 +11645,7 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
     }).catch(function (err) {
       var msg = 'AI Place error: ' + ((err && err.message) || 'Analyze failed');
       _setPolaroidAiStatus(msg, true);
-      if (st.open) appendMessage('assistant', msg, 'error');
+      appendMessage('assistant', msg, 'error');
       return { ok: false, error: msg };
     }).finally(function () {
       _aiPlaceBusy = false;

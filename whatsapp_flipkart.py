@@ -32,6 +32,12 @@ if not log.handlers:
     log.addHandler(_h)
 
 WA_URL = "https://web.whatsapp.com/"
+WA_ORIGIN = "https://web.whatsapp.com"
+_browser_launch_lock = threading.Lock()
+
+
+def _is_wa_url(url: str | None) -> bool:
+    return (url or "").strip().lower().startswith(WA_ORIGIN)
 BROWSER_DATA_DIR = Path(__file__).parent / ".whatsapp_browser_data"
 WA_JS_PATH = (Path(__file__).parent / "whatsapp-order-media-extension"
               / "lib" / "wppconnect-wa.js")
@@ -47,6 +53,13 @@ UI_DEBUG_MAX_PER_RUN = 15
 # Chats with one of these results in the report are skipped on the next run.
 PROCESSED_STATUSES = {"done", "partial", "failed", "skipped"}
 UI_SELECT_TIMEOUT_SEC = 240
+UI_MEDIA_BATCH_SIZE = 24
+UI_DOCS_BATCH_SIZE = 12
+WARM_MEDIA_ENABLED = True
+WARM_MEDIA_CONCURRENCY = 4
+WARM_MEDIA_TIMEOUT_MS = 15000
+WARM_MEDIA_MAX_BYTES = 250 * 1024 * 1024
+DEFAULT_WAJS_FALLBACK = False
 LOGIN_TIMEOUT_SEC = 300
 SYNC_TIMEOUT_SEC = 240
 DOWNLOAD_BATCH = 8          # files transferred from the page per round trip
@@ -92,7 +105,7 @@ STATUS_JS = """() => {
 
 # Helper API installed into the page once WA-JS is ready (window.__fkwa).
 HELPER_JS = r"""() => {
-  if (window.__fkwa && window.__fkwa.v === 9) return true;
+  if (window.__fkwa && window.__fkwa.v === 10) return true;
   const WPP = window.WPP;
   const str = (v) => (typeof v === 'string' ? v : '');
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -539,6 +552,51 @@ async function scan(chatId) {
     return { id, ok: false, error: errText(last) };
   }
 
+  async function warmOne(id, timeoutMs) {
+    let msg = null;
+    try { msg = await withTimeout(WPP.chat.getMessageById(id), 8000, 'Message lookup'); } catch (_) {}
+    if (!msg || msg.isViewOnce) return { id, ok: false, skipped: true };
+    const tmo = timeoutMs || 15000;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const blob = await withTimeout(WPP.chat.downloadMedia(id), tmo, 'Warm media');
+        const bytes = (blob && typeof blob.size === 'number') ? blob.size : (Number(msg.size) || 0);
+        return { id, ok: !!(blob && bytes > 0), bytes };
+      } catch (e) {
+        const txt = errText(e);
+        if (/not[_\s]?found|404|410|gone|no longer/i.test(txt)) {
+          return { id, ok: false, missing: true, error: txt };
+        }
+        if (attempt === 0) await sleep(450);
+      }
+    }
+    return { id, ok: false, error: 'Warm media failed' };
+  }
+
+  async function warmMedia(ids, concurrency, timeoutMs, maxBytes, deadlineMs) {
+    const start = Date.now();
+    const limitMs = deadlineMs || 45000;
+    const byteCap = maxBytes || (250 * 1024 * 1024);
+    let next = 0, warmed = 0, missing = 0, failed = 0, totalBytes = 0;
+    async function worker() {
+      while (next < ids.length) {
+        if (Date.now() - start > limitMs || totalBytes >= byteCap) break;
+        const k = next++;
+        const r = await warmOne(ids[k], timeoutMs || 15000);
+        if (r.ok) {
+          warmed++;
+          totalBytes += (r.bytes || 0);
+        } else if (!r.skipped) {
+          if (r.missing) missing++;
+          else failed++;
+        }
+      }
+    }
+    const n = Math.max(1, Math.min(concurrency || 4, ids.length));
+    await Promise.all(Array.from({ length: n }, worker));
+    return { total: ids.length, processed: next, warmed, missing, failed, totalBytes };
+  }
+
   async function fetchMany(ids, concurrency) {
     const out = new Array(ids.length);
     let next = 0;
@@ -708,7 +766,7 @@ function activeId() {
     return (await archivedModels()).length;
   }
 
-  window.__fkwa = {v:9, listArchived, archivedCount, findChatsByPhones, scan, fetchMany,
+  window.__fkwa = {v:10, listArchived, archivedCount, findChatsByPhones, scan, warmMedia, fetchMany,
                    open, close, unarchive, markUnread, markRead };
   return true;
 }"""
@@ -741,7 +799,7 @@ PANEL_COUNT_JS = r"""() => {
 # tiles / document rows and their tick boxes, the "N selected" counter and the
 # download button.  Pure DOM, no class names (they change with every release).
 UI_JS = r"""() => {
-  if (window.__fkui && window.__fkui.v === 6) return true;
+  if (window.__fkui && window.__fkui.v === 7) return true;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const rectOf = (el) => el.getBoundingClientRect();
   const visible = (el) => {
@@ -986,15 +1044,51 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
   }
   const isChecked = (el) => !!(el && (hasCheckedAttr(el) || [...el.querySelectorAll(CHECKBOX)].some(hasCheckedAttr)));
 
-  function checkboxIn(left, top, w, h) {
+  function footerTopOf(root) {
+    let minTop = innerHeight;
+    if (!root) return minTop;
+    const rr = rectOf(root);
+    for (const el of root.querySelectorAll('button, [role="button"], a, span, div')) {
+      const t = ownText(el);
+      if (!t || t.length > 50 || !/^view\s+(media|docs|links)\s+from\s+all\s+chats$/i.test(t)) continue;
+      let cur = el;
+      for (let i = 0; i < 4 && cur && cur !== root; i++) {
+        const r = rectOf(cur);
+        if (r.height > 20 && r.height <= 96 && r.top > innerHeight * 0.45) {
+          if (r.width >= rr.width * 0.5 || i === 0) minTop = Math.min(minTop, r.top);
+        }
+        cur = cur.parentElement;
+      }
+    }
+    return minTop;
+  }
+
+  function checkboxIn(left, top, w, h, minY, maxY) {
+    const root = galleryRoot();
+    const loY = typeof minY === 'number' ? minY : 0;
+    const hiY = typeof maxY === 'number' ? maxY : innerHeight;
     for (const el of document.querySelectorAll(CHECKBOX)) {
       if (!visible(el) || el.closest('#pane-side') || el.closest('#main')) continue;
       const c = center(el);
+      if (c.y < loY || c.y > hiY) continue;
       if (c.x >= left - 6 && c.x <= left + w + 6 && c.y >= top - 6 && c.y <= top + h + 6) {
+        const hit = document.elementFromPoint(c.x, c.y);
+        if (hit && root && !root.contains(hit)) continue;
         return { x: c.x, y: c.y, checked: hasCheckedAttr(el) };
       }
     }
     return null;
+  }
+
+  function tabBounds(root, sc) {
+    const drawerRect = rectOf(root);
+    const area = rectOf(sc || root);
+    const tabEl = leafText(/^docs$/i, true) || leafText(/^media$/i, true);
+    const tabRow = tabEl ? (tabEl.closest('[role="tablist"]') || tabEl) : null;
+    const minTop = Math.max(area.top, tabRow ? rectOf(tabRow).bottom + 4 : area.top);
+    const footerTop = footerTopOf(root);
+    const maxBottom = Math.min(area.bottom - 2, footerTop - 4);
+    return { drawerRect, area, minTop, maxBottom };
   }
 
   // Visible media tiles ('media') or document rows ('docs').
@@ -1002,13 +1096,9 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
     const root = galleryRoot();
     if (!root) return null;
     const sc = scroller(root);
-    const drawerRect = rectOf(root);
-    const area = rectOf(sc || root);
-    const tabEl = leafText(/^docs$/i, true) || leafText(/^media$/i, true);
-    const tabRow = tabEl ? (tabEl.closest('[role="tablist"]') || tabEl) : null;
-    const minTop = Math.max(area.top, tabRow ? rectOf(tabRow).bottom + 4 : area.top);
-    const maxBottom = area.bottom - 2;
+    const { drawerRect, area, minTop, maxBottom } = tabBounds(root, sc);
     const scrollTop = sc ? sc.scrollTop : 0;
+    const maxTile = Math.min(260, Math.max(150, area.width * 0.48));
     const cands = [];
     for (const el of (sc || root).querySelectorAll('div, button, a, li')) {
       const r = rectOf(el);
@@ -1016,12 +1106,12 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
       const visTop = Math.max(r.top, minTop);
       const visBot = Math.min(r.bottom, maxBottom);
       const visH = visBot - visTop;
-      if (visH < 26) continue;
+      if (visH < 24) continue;
       if (kind === 'media') {
         const big = Math.max(r.width, r.height);
-        if (big > 420 || Math.abs(r.width - r.height) > 0.2 * big) continue;
-        if (r.top < minTop - 16 || r.bottom > maxBottom + 16) continue;
-        if (!el.querySelector('img, video, canvas, [style*="background-image"]') &&
+        if (big > maxTile || Math.abs(r.width - r.height) > 0.25 * big) continue;
+        if (r.top < minTop - 24 || r.bottom > maxBottom + 24) continue;
+        if (!el.querySelector('img, video, canvas, [style*="background-image"], [role="checkbox"], [data-icon*="video"], [data-icon*="play"]') &&
             !/url\(/.test(el.style.backgroundImage || '')) continue;
       } else {
         if (r.width < area.width * 0.55 || r.height < 36 || r.height > 240) continue;
@@ -1035,34 +1125,91 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
       const r = rectOf(el);
       const visTop = Math.max(r.top, minTop + 4);
       const visBot = Math.min(r.bottom, maxBottom - 4);
+      const visH = Math.max(0, visBot - visTop);
       const visY = visBot > visTop ? (visTop + visBot) / 2 : (r.top + r.height / 2);
-      const top = Math.round((r.top - area.top + scrollTop) / 12);
+      const absY = Math.round(r.top - area.top + scrollTop);
+      const col = kind === 'media'
+        ? Math.max(0, Math.round((r.left - area.left) / Math.max(r.width, 40)))
+        : 0;
+      const topBucket = Math.round(absY / 12);
       const cb = kind === 'docs'
-        ? checkboxIn(drawerRect.left - 8, visTop - 8, drawerRect.width + 16, Math.max(r.height, visBot - visTop) + 16)
-        : checkboxIn(r.left, r.top, r.width, r.height);
+        ? checkboxIn(drawerRect.left - 8, visTop - 8, drawerRect.width + 16, Math.max(r.height, visH) + 16, minTop + 4, maxBottom - 4)
+        : checkboxIn(r.left, r.top, r.width, r.height, minTop + 2, maxBottom - 2);
+      const cx = r.left + r.width / 2;
+      let clickable = false;
+      if (kind === 'media') {
+        clickable = visH >= Math.min(r.height * 0.60, 50) && visY >= minTop + 6 && visY <= maxBottom - 6;
+      } else {
+        const refY = cb ? cb.y : (r.top + r.height / 2);
+        const refX = cb ? cb.x : (drawerRect.left + 24);
+        const hit = document.elementFromPoint(refX, refY);
+        clickable = refY >= minTop + 8 && refY <= maxBottom - 8 && (!hit || root.contains(hit));
+      }
       return {
-        // position inside the list: stable while scrolling (rows are recycled)
-        key: kind === 'media' ? top + ':' + Math.round((r.left - area.left) / 12) : 'r' + top,
-        x: r.left + r.width / 2, y: r.top + r.height / 2, visY,
+        key: kind === 'media' ? topBucket + ':' + Math.round((r.left - area.left) / 12) : 'r' + topBucket,
+        col, absY, clickable, minTop, maxBottom,
+        x: cx, y: r.top + r.height / 2, visY,
         left: r.left, top: r.top, w: r.width, h: r.height,
         areaLeft: drawerRect.left, areaWidth: drawerRect.width,
         cb,
         checked: isChecked(el) || !!(cb && cb.checked),
       };
-    }).sort((a, b) => a.top - b.top || a.left - b.left);
+    }).sort((a, b) => a.absY - b.absY || a.left - b.left);
   }
 
-  function scroll(mode) {
+  function scrollItemCenter(absY, kind) {
     const root = galleryRoot();
     const sc = root && scroller(root);
-    if (!sc) return { atBottom: true, scrollable: false, scrollHeight: 0 };
+    if (!sc) return false;
+    const { area } = tabBounds(root, sc);
+    const list = items(kind) || [];
+    const target = list.find((it) => Math.abs(it.absY - absY) <= 24);
+    if (target) {
+      const targetMid = target.top + target.h / 2;
+      const viewMid = area.top + sc.clientHeight * 0.45;
+      sc.scrollTop = Math.max(0, sc.scrollTop + (targetMid - viewMid));
+      return true;
+    }
+    return false;
+  }
+
+  function scroll(mode, val) {
+    const root = galleryRoot();
+    const sc = root && scroller(root);
+    if (!sc) return { atBottom: true, scrollable: false, scrollHeight: 0, scrollTop: 0 };
     if (mode === 'top') sc.scrollTop = 0;
-    else if (mode === 'down') sc.scrollTop = sc.scrollTop + Math.max(120, Math.floor(sc.clientHeight * 0.6));
+    else if (mode === 'set' && typeof val === 'number') sc.scrollTop = Math.max(0, val);
+    else if (mode === 'down') sc.scrollTop = sc.scrollTop + Math.max(90, Math.floor(sc.clientHeight * 0.35));
     return {
       atBottom: sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4,
       scrollable: true,
       scrollHeight: sc.scrollHeight,
+      scrollTop: sc.scrollTop,
     };
+  }
+
+  function galleryLoading() {
+    const root = galleryRoot();
+    if (!root) return false;
+    if ([...root.querySelectorAll('[role="progressbar"]')].some(visible)) return true;
+    return [...root.querySelectorAll('span, div')].some((el) => {
+      if (!visible(el)) return false;
+      const t = ownText(el);
+      return t && t.length < 60 && /loading|syncing|fetching/i.test(t);
+    });
+  }
+
+  function mediaErrorToast() {
+    for (const el of document.querySelectorAll('#app span, #app div, [role="alert"], [role="status"]')) {
+      if (!visible(el)) continue;
+      const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      if (!t || t.length > 180) continue;
+      if (/couldn.?t be downloaded|no longer on your phone|unable to download/i.test(t)) {
+        const m = t.match(/(\d+)\s+files?\s+couldn/i);
+        return { text: t, missing: m ? parseInt(m[1], 10) : 1 };
+      }
+    }
+    return null;
   }
 
   function selectionToolbar() {
@@ -1278,9 +1425,10 @@ const rendered = (el) => { const r = rectOf(el); return r.width > 0 && r.height 
     return { ok: true, steps, count: lastCount };
   }
 
-  window.__fkui = {v:6, selectedCount, tab, mediaLinksDocs, clickMediaLinksDocs, scrollInfoPanel,
+  window.__fkui = {v:7, selectedCount, tab, mediaLinksDocs, clickMediaLinksDocs, scrollInfoPanel,
                    infoOpen, galleryOpen, headerTargets, menuItem, dumpRight, galleryOnTop, items,
-                   checkboxIn, scroll, downloadButton, clickDownloadButton, scrollChatTop, hydrateArchivedList };
+                   checkboxIn, scroll, scrollItemCenter, galleryLoading, mediaErrorToast,
+                   downloadButton, clickDownloadButton, scrollChatTop, hydrateArchivedList };
   return true;
 }"""
 
@@ -2550,6 +2698,9 @@ class WhatsAppBrowser:
         if self.context is not None:
             try:
                 pages = [p for p in self.context.pages if not p.is_closed()]
+                wa_pages = [p for p in pages if _is_wa_url(p.url)]
+                if wa_pages:
+                    return wa_pages[0]
                 return pages[0] if pages else self.context.new_page()
             except Exception:
                 self.close()
@@ -2558,14 +2709,16 @@ class WhatsAppBrowser:
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
         _allow_multiple_downloads(self.data_dir)
-        self.pw = sync_playwright().start()
         args = [
             "--disable-blink-features=AutomationControlled",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-session-crashed-bubble",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
             "--disable-backgrounding-occluded-windows",
+            "--disable-background-networking",
+            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider",
             "--disable-dev-shm-usage",
             "--disable-gpu-shader-disk-cache",
             "--disk-cache-size=104857600",
@@ -2578,30 +2731,50 @@ class WhatsAppBrowser:
         else:
             args.append("--start-maximized")
 
-        last_exc = None
-        for channel in ("chromium", "chrome", "msedge"):
-            try:
-                self.context = self.pw.chromium.launch_persistent_context(
-                    user_data_dir=str(self.data_dir),
-                    headless=False,
-                    no_viewport=True,
-                    bypass_csp=True,    # lets WA-JS be injected as a script tag
-                    args=args,
-                    ignore_default_args=["--enable-automation"],
-                    channel=channel,
-                )
-                break
-            except Exception as exc:
-                last_exc = exc
-                log.warning("[B%d] Could not launch %s: %s",
-                            self.slot, channel, str(exc).splitlines()[0])
-        else:
-            self.close()
-            raise last_exc
-        self.context.add_init_script(script=WPP_CONFIG_JS)
+        # Serialize cold browser launches so parallel slots don't contend on startup
+        with _browser_launch_lock:
+            self.pw = sync_playwright().start()
+            last_exc = None
+            for channel in ("chromium", "chrome", "msedge"):
+                try:
+                    self.context = self.pw.chromium.launch_persistent_context(
+                        user_data_dir=str(self.data_dir),
+                        headless=False,
+                        no_viewport=True,
+                        bypass_csp=True,    # lets WA-JS be injected as a script tag
+                        args=args,
+                        ignore_default_args=["--enable-automation"],
+                        channel=channel,
+                    )
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    log.warning("[B%d] Could not launch %s: %s",
+                                self.slot, channel, str(exc).splitlines()[0])
+            else:
+                self.close()
+                raise last_exc
+            self.context.add_init_script(script=WPP_CONFIG_JS)
+
         log.info("[B%d] Browser launched (profile %s)", self.slot, self.data_dir)
-        pages = self.context.pages
-        return pages[0] if pages else self.context.new_page()
+        existing = [p for p in self.context.pages if not p.is_closed()]
+        wa_pages = [p for p in existing if _is_wa_url(p.url)]
+        if wa_pages:
+            return wa_pages[0]
+
+        # Open a clean tab after add_init_script and close the initial startup
+        # about:blank tab to avoid Chromium's startup-tab navigation deadlock.
+        try:
+            fresh = self.context.new_page()
+            for p in existing:
+                try:
+                    if not p.is_closed():
+                        p.close()
+                except Exception:
+                    pass
+            return fresh
+        except Exception:
+            return existing[0] if existing else self.context.new_page()
 
     def reset_page(self, old_page=None, window_rect: tuple[int, int, int, int] | None = None):
         """Open a fresh renderer tab first, then close the old/crashed tab to
@@ -2726,20 +2899,35 @@ def _click_use_here(page) -> None:
         pass
 
 
-def _goto_whatsapp(page) -> None:
+def _goto_whatsapp(page, timeout_ms: int = 18000) -> bool:
     try:
-        if not page.url.startswith(WA_URL):
-            page.goto(WA_URL, wait_until="domcontentloaded", timeout=60000)
+        if _is_wa_url(page.url):
+            return True
+        page.goto(WA_URL, wait_until="commit", timeout=timeout_ms)
+        return _is_wa_url(page.url)
     except Exception as exc:
         log.warning("Navigation issue: %s", str(exc).splitlines()[0])
+        try:
+            if _is_wa_url(page.url):
+                return True
+            if (page.url or "").strip() in ("", "about:blank"):
+                page.evaluate("(u) => { window.location.replace(u); }", WA_URL)
+                page.wait_for_url(re.compile(r"^https://web\.whatsapp\.com", re.I), timeout=8000)
+                return _is_wa_url(page.url)
+        except Exception:
+            pass
+        return _is_wa_url(getattr(page, "url", ""))
 
 
 def _ensure_whatsapp(browser, page, q, task_id, label: str = ""):
     """Open WhatsApp Web, inject WA-JS and wait for login + sync.
-    Returns (page, status) — page may be a new tab if the old one crashed —
-    or (page, None) on timeout / stop."""
+    Returns (page, status) — page may be a new tab or restarted browser if
+    the old one stuck/crashed — or (page, None) on timeout / stop."""
     prefix = f"[{label}] " if label else ""
-    _goto_whatsapp(page)
+    blank_retries = 0
+    browser_restarts = 0
+    if not _goto_whatsapp(page):
+        blank_retries += 1
     asked_login = False
     last_note = None
     login_deadline = time.time() + LOGIN_TIMEOUT_SEC
@@ -2750,6 +2938,29 @@ def _ensure_whatsapp(browser, page, q, task_id, label: str = ""):
         if page.is_closed():
             log.info("%sWhatsApp tab was closed", prefix)
             return page, None
+        if not _is_wa_url(page.url):
+            blank_retries += 1
+            if blank_retries >= 3 and browser_restarts < 2:
+                log.warning("%sBrowser stuck on '%s' — restarting browser context",
+                            prefix, page.url or "about:blank")
+                _emit(q, stage="whatsapp", pct=1, done=False,
+                      detail=f"{prefix}Browser stuck on blank page — restarting browser…")
+                browser.close()
+                time.sleep(1.0)
+                page = browser.page()
+                browser_restarts += 1
+                blank_retries = 0
+            else:
+                log.warning("%sTab stuck on '%s' — opening fresh tab and retrying WhatsApp Web",
+                            prefix, page.url or "about:blank")
+                _emit(q, stage="whatsapp", pct=1, done=False,
+                      detail=f"{prefix}Tab stuck on blank page — retrying in a fresh tab…")
+                page = browser.reset_page(page)
+            if not _goto_whatsapp(page):
+                time.sleep(1.5)
+                continue
+        else:
+            blank_retries = 0
         try:
             st = page.evaluate(STATUS_JS)
         except Exception as exc:
@@ -2768,7 +2979,7 @@ def _ensure_whatsapp(browser, page, q, task_id, label: str = ""):
                 if note != last_note:
                     _emit(q, stage="whatsapp", pct=0, done=False, detail=note)
                     last_note = note
-                if not page.url.startswith(WA_URL):
+                if not _is_wa_url(page.url):
                     _goto_whatsapp(page)
                 time.sleep(2)
                 continue
@@ -2815,7 +3026,7 @@ def _ensure_helper(browser, page, q, task_id, label: str = "",
     if not force_reset:
         try:
             if not page.is_closed() and page.evaluate(
-                    "() => !!(window.__fkwa && window.__fkwa.v === 9 && window.WPP && window.WPP.isReady)"):
+                    "() => !!(window.__fkwa && window.__fkwa.v === 10 && window.WPP && window.WPP.isReady)"):
                 return page
         except Exception as exc:
             if _is_crashed_error(exc):
@@ -2910,6 +3121,21 @@ def _open_contact_info(page) -> bool:
             if page.evaluate(is_open):
                 return True
         log.info("Contact info did not open via the header %s", how)
+
+    # Direct DOM click fallback on header title/button
+    try:
+        page.evaluate("""() => {
+            const h = document.querySelector('#main header');
+            if (!h) return;
+            const t = h.querySelector('span[dir="auto"], [data-testid*="conversation-info-header"], img');
+            (t && (t.closest('button, [role="button"]') || t) || h).click();
+        }""")
+        for _ in range(10):
+            _ui_wait(page, 250)
+            if page.evaluate(is_open):
+                return True
+    except Exception:
+        pass
     return False
 
 
@@ -3132,67 +3358,6 @@ def _ui_toggle(page, kind: str, it: dict) -> str:
     return "could not tick an item"
 
 
-def _ui_select_all(page, kind: str, ctx: dict, tab: str,
-                   expected: int | None = None) -> tuple[int, str]:
-    """Scroll through the tab from the top, ticking every item (manual way)."""
-    page.evaluate("() => window.__fkui.scroll('top')")
-    _ui_wait(page, 350)
-    if expected and expected > 0:
-        for _ in range(6):
-            its_init = page.evaluate("(k) => window.__fkui.items(k)", kind)
-            if its_init is None:
-                return -1, "the media panel was closed"
-            if its_init:
-                break
-            _ui_wait(page, 350)
-    done: set[str] = set()
-    at_bottom = False
-    bottom_checks = 0
-    last_height = 0
-    deadline = time.time() + UI_SELECT_TIMEOUT_SEC
-    for _ in range(2000):
-        if _is_stopped(ctx["task_id"]):
-            return -1, "stopped"
-        if time.time() > deadline:
-            return -1, f"timed out after {UI_SELECT_TIMEOUT_SEC}s"
-        its = page.evaluate("(k) => window.__fkui.items(k)", kind)
-        if its is None:
-            return -1, "the media panel was closed"
-        new = 0
-        for it in its:
-            if it["key"] in done:
-                continue
-            done.add(it["key"])
-            new += 1
-            if it["checked"]:
-                continue
-            err = _ui_toggle(page, kind, it)
-            if err:
-                return -1, err
-        if at_bottom and not new:
-            # Wait briefly in case WhatsApp is lazy-loading older rows
-            _ui_wait(page, 450)
-            chk = page.evaluate("() => window.__fkui.scroll('check')")
-            h = chk.get("scrollHeight", 0)
-            if h > last_height and not chk.get("atBottom"):
-                last_height = h
-                at_bottom = False
-                bottom_checks = 0
-                continue
-            bottom_checks += 1
-            needed = 3 if (expected and _ui_selected(page) < expected) else 2
-            if bottom_checks >= needed:
-                break
-            continue
-        bottom_checks = 0
-        st = page.evaluate("() => window.__fkui.scroll('down')")
-        _ui_wait(page, 220)
-        at_bottom = bool(st.get("atBottom"))
-        last_height = st.get("scrollHeight", last_height)
-        ctx["progress"](f"{tab} tab: {_ui_selected(page)} ticked")
-    return _ui_selected(page), ""
-
-
 def _unique_path(folder: Path, name: str) -> Path:
     stem, ext = os.path.splitext(name)
     target, n = folder / name, 1
@@ -3273,13 +3438,127 @@ def _ui_download_selected(page, n: int, dest: Path) -> tuple[list[Path], str]:
     return files, ""
 
 
+def _ui_download_tab_batched(page, tab: str, kind: str, dest: Path, ctx: dict,
+                             expected: int | None = None) -> tuple[list[Path], int, str]:
+    """Scroll through `tab` from top to bottom, ticking and downloading in safe batches
+    (25 media / 12 docs) so WhatsApp never stalls on huge ZIPs."""
+    batch_limit = UI_MEDIA_BATCH_SIZE if kind == "media" else UI_DOCS_BATCH_SIZE
+    page.evaluate("() => window.__fkui.scroll('top')")
+    _ui_wait(page, 400)
+
+    if expected and expected > 0:
+        for _ in range(8):
+            its_init = page.evaluate("(k) => window.__fkui.items(k)", kind)
+            if its_init is None:
+                return [], 0, "the media panel was closed"
+            if its_init:
+                break
+            _ui_wait(page, 350)
+
+    all_files: list[Path] = []
+    total_ticked = 0
+    done_keys: set[str] = set()
+    at_bottom = False
+    bottom_checks = 0
+    last_height = 0
+    deadline = time.time() + UI_SELECT_TIMEOUT_SEC
+
+    def _flush_batch() -> str:
+        sel = _ui_selected(page)
+        if sel <= 0:
+            return ""
+        ctx["progress"](f"{tab} tab: downloading batch of {sel} file(s) ({total_ticked} total)")
+        files, err = _ui_download_selected(page, sel, dest)
+        all_files.extend(files)
+        for _ in range(6):
+            if not _ui_selected(page):
+                break
+            _ui_wait(page, 200)
+        if _ui_selected(page):
+            page.keyboard.press("Escape")
+            _ui_wait(page, 350)
+        if err:
+            return err
+        if len(files) != sel:
+            return f"{sel} ticked but {len(files)} downloaded"
+        return ""
+
+    for _ in range(2500):
+        if _is_stopped(ctx["task_id"]):
+            return all_files, total_ticked, "stopped"
+        if time.time() > deadline:
+            return all_files, total_ticked, f"timed out after {UI_SELECT_TIMEOUT_SEC}s"
+
+        its = page.evaluate("(k) => window.__fkui.items(k)", kind)
+        if its is None:
+            return all_files, total_ticked, "the media panel was closed"
+
+        new_found = 0
+        flushed_in_pass = False
+        for it in its:
+            if it["key"] in done_keys:
+                continue
+            if not it.get("clickable", True):
+                page.evaluate("([y, k]) => window.__fkui.scrollItemCenter(y, k)", [it["absY"], kind])
+                _ui_wait(page, 180)
+                refreshed = page.evaluate("(k) => window.__fkui.items(k)", kind) or []
+                match = next((x for x in refreshed if x["key"] == it["key"]), None)
+                if match:
+                    it = match
+            done_keys.add(it["key"])
+            new_found += 1
+            if not it["checked"]:
+                err = _ui_toggle(page, kind, it)
+                if err:
+                    return all_files, total_ticked, err
+                total_ticked += 1
+
+            if _ui_selected(page) >= batch_limit:
+                err = _flush_batch()
+                if err:
+                    return all_files, total_ticked, err
+                flushed_in_pass = True
+                break
+
+        # Re-scan the SAME viewport after a batch flush (never scroll past remaining items on this row!)
+        if flushed_in_pass:
+            continue
+
+        if at_bottom and not new_found:
+            _ui_wait(page, 500)
+            if page.evaluate("() => window.__fkui.galleryLoading()"):
+                bottom_checks = 0
+                continue
+            chk = page.evaluate("() => window.__fkui.scroll('check')")
+            h = chk.get("scrollHeight", 0)
+            if h > last_height and not chk.get("atBottom"):
+                last_height = h
+                at_bottom = False
+                bottom_checks = 0
+                continue
+            bottom_checks += 1
+            needed = 4 if (expected and total_ticked < expected) else 2
+            if bottom_checks >= needed:
+                break
+            continue
+
+        bottom_checks = 0
+        st = page.evaluate("() => window.__fkui.scroll('down')")
+        _ui_wait(page, 250)
+        at_bottom = bool(st.get("atBottom"))
+        last_height = st.get("scrollHeight", last_height)
+        ctx["progress"](f"{tab} tab: {total_ticked} ticked")
+
+    err = _flush_batch()
+    return all_files, total_ticked, err
+
+
 def _ui_download_all(page, dest: Path, ctx: dict, panel: int | None = None,
                      links: int = 0, exp_media: int | None = None,
                      exp_docs: int | None = None) -> dict:
-    """Media tab then Docs tab: tick everything, click download."""
+    """Media tab then Docs tab: tick and download in safe batches."""
     res = {"ok": False, "files": [], "media": 0, "docs": 0, "error": ""}
     for tab, kind in (("Media", "media"), ("Docs", "docs")):
-        # Skip Docs tab when Media + Links already match WhatsApp's total and WA-JS found 0 docs
         if kind == "docs" and exp_docs == 0 and panel is not None and res["media"] + links >= panel:
             continue
         err = _ui_open_gallery(page)
@@ -3289,43 +3568,15 @@ def _ui_download_all(page, dest: Path, ctx: dict, panel: int | None = None,
         if not _ui_click_tab(page, tab):
             res["error"] = f"'{tab}' tab not found"
             return res
-        if _ui_selected(page):                  # leftover selection
-            page.keyboard.press("Escape")
-            _ui_wait(page, 350)
-            if _ui_open_gallery(page) or not _ui_click_tab(page, tab) or _ui_selected(page):
-                res["error"] = "could not clear the previous selection"
-                return res
-        if not page.evaluate("() => window.__fkui.galleryOpen()"):
-            err = _ui_open_gallery(page)
-            if err or not _ui_click_tab(page, tab):
-                res["error"] = f"{tab} tab: {err or 'tab disappeared'}"
-                return res
-        ctx["progress"](f"ticking all items in the {tab} tab")
-        exp = exp_media if kind == "media" else exp_docs
-        n, err = _ui_select_all(page, kind, ctx, tab, expected=exp)
-        if err:
-            res["error"] = f"{tab} tab: {err}"
-            return res
-        res[kind] = n
-        if not n:
-            continue
-        ctx["progress"](f"downloading {n} file(s) from the {tab} tab")
-        files, err = _ui_download_selected(page, n, dest / kind)
-        res["files"].extend(files)
-        # Wait for WhatsApp to clear selection automatically; pressing Escape
-        # when nothing is selected closes the entire media panel.
-        for _ in range(5):
-            if not _ui_selected(page):
-                break
-            _ui_wait(page, 200)
         if _ui_selected(page):
             page.keyboard.press("Escape")
             _ui_wait(page, 350)
+        exp = exp_media if kind == "media" else exp_docs
+        files, ticked, err = _ui_download_tab_batched(page, tab, kind, dest / kind, ctx, expected=exp)
+        res["files"].extend(files)
+        res[kind] = ticked
         if err:
             res["error"] = f"{tab} tab: {err}"
-            return res
-        if len(files) != n:
-            res["error"] = f"{tab} tab: {n} ticked but {len(files)} downloaded"
             return res
     res["ok"] = True
     return res
@@ -3603,6 +3854,22 @@ def _download_chat(page, chat: dict, ctx: dict) -> dict:
         for lst in (scan["itemsIndex"], scan["itemsFull"])
     )
 
+    # Pre-warm media blobs in WhatsApp Web's memory cache before UI clicking (no disk save)
+    if WARM_MEDIA_ENABLED and items and ctx["method"] == "ui":
+        warm_ids = [it["id"] for it in items if not it.get("viewOnce")]
+        if warm_ids:
+            ctx["progress"](f"pre-loading {len(warm_ids)} media item(s) in WhatsApp cache…")
+            try:
+                wres = page.evaluate(
+                    "([ids, c, tmo, cap]) => window.__fkwa.warmMedia(ids, c, tmo, cap, 45000)",
+                    [warm_ids, WARM_MEDIA_CONCURRENCY, WARM_MEDIA_TIMEOUT_MS, WARM_MEDIA_MAX_BYTES],
+                )
+                log.info("[B%d] %s: pre-warmed %s/%s items",
+                         ctx["slot"], row["phone"], (wres or {}).get("warmed"), len(warm_ids))
+            except Exception as exc:
+                log.warning("[B%d] %s: pre-warm skipped: %s",
+                            ctx["slot"], row["phone"], str(exc).splitlines()[0])
+
     tmp = Path(tempfile.mkdtemp(prefix="fkwa_"))
     try:
         def try_ui() -> dict:
@@ -3625,12 +3892,14 @@ def _download_chat(page, chat: dict, ctx: dict) -> dict:
             if (res["media"], res["docs"]) != (exp_media, exp_docs):
                 log.info("[B%d] %s: media panel ticked %d media + %d docs (WA-JS lists %d + %d, panel %s)",
                          ctx["slot"], row["phone"], res["media"], res["docs"], exp_media, exp_docs, panel)
-            # If Media Panel missed items badly (e.g. got 0 or 1 out of 37-39 photos), trigger WA-JS fallback!
+            # Compare against WhatsApp's own UI panel count when available (avoid false
+            # rejection when WA-JS's store includes old/deleted messages not in the panel).
+            expected_ui = max(0, panel - links) if (panel is not None and panel > 0) else (exp_media + exp_docs)
             problem = ""
-            if exp_total > 0 and len(files) == 0:
-                problem = f"media panel returned 0 files while WA-JS sees {exp_total}"
-            elif exp_total >= 3 and len(files) < max(2, int(exp_total * 0.70)):
-                problem = f"media panel incomplete ({len(files)}/{exp_total} items)"
+            if expected_ui > 0 and len(files) == 0:
+                problem = f"media panel returned 0 files (expected {expected_ui})"
+            elif expected_ui > 0 and len(files) < expected_ui:
+                problem = f"media panel incomplete ({len(files)}/{expected_ui} items)"
             return {"used": "ui", "files": files, "failed": [], "problem": problem,
                     "label": f"media panel ({res['media']} media + {res['docs']} docs)"}
 
@@ -4659,7 +4928,7 @@ def _start(kind: str):
 
     opts = {"base": base, "mode": mode, "dry_run": bool(data.get("dry_run")),
             "method": "wpp" if data.get("method") == "wpp" else "ui",
-            "fallback": data.get("fallback", True) is not False,
+            "fallback": bool(data.get("fallback", DEFAULT_WAJS_FALLBACK)),
             "reprocess": bool(data.get("reprocess")), "limit": limit,
             "browsers": browsers}
 
