@@ -2188,7 +2188,7 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
       </div>
       <div class="form-group" style="max-width:96px;">
         <label for="amzWindows">Windows</label>
-        <input type="number" class="form-input" id="amzWindows" value="6" min="1" max="10" title="Number of parallel browser windows">
+        <input type="number" class="form-input" id="amzWindows" value="3" min="1" max="10" title="Number of parallel browser windows">
       </div>
       <div>
         <button id="amzRunBtn" class="btn btn-success">&#9654; Download Orders</button>
@@ -7960,7 +7960,7 @@ $ship.addEventListener('change', function(){ $runBtn.disabled = !this.value; });
         var shipFolder = $ship.value
         if(!shipFolder){ showAlert('danger', 'Select a ship folder first.'); return; }
         var day = $shipDay.value;
-        var winCount = Math.max(1, Math.min(10, parseInt(($windows && $windows.value) || '6', 10) || 6));
+        var winCount = Math.max(1, Math.min(10, parseInt(($windows && $windows.value) || '3', 10) || 3));
 
         $runBtn.disabled = true;
         $stopBtn.style.display = 'inline-block';
@@ -11096,15 +11096,16 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
     </div>
   </div>
 
-  <div id="copilotTokenPopover" style="display:none;background:rgba(11,16,30,0.98);border-bottom:1px solid rgba(56,189,248,0.28);padding:10px 12px;font-size:0.74rem;color:#e2e8f0;max-height:245px;overflow-y:auto;">
+  <div id="copilotTokenPopover" style="display:none;background:rgba(11,16,30,0.98);border-bottom:1px solid rgba(56,189,248,0.28);padding:10px 12px;font-size:0.74rem;color:#e2e8f0;max-height:340px;overflow-y:auto;">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:7px;">
-      <strong style="color:#7dd3fc;font-size:0.77rem;"><i class="ri-bar-chart-2-line"></i> API Token Usage (24h DB)</strong>
+      <strong style="color:#7dd3fc;font-size:0.77rem;"><i class="ri-bar-chart-2-line"></i> API Token &amp; RPD Usage (24h DB)</strong>
       <div style="display:flex;gap:5px;">
         <button type="button" id="copilotTokenRefreshBtn" class="btn-secondary" style="padding:2px 8px;font-size:0.68rem;">Refresh</button>
         <button type="button" id="copilotTokenCloseBtn" class="btn-secondary" style="padding:2px 8px;font-size:0.68rem;">Close</button>
       </div>
     </div>
     <div id="copilotTokenSummaryGrid" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:8px;"></div>
+    <div id="copilotTokenModelList" style="margin-bottom:8px;"></div>
     <div id="copilotTokenRecentList" style="font-family:var(--font-mono);font-size:0.68rem;color:#94a3b8;line-height:1.45;"></div>
   </div>
 
@@ -11411,6 +11412,33 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
             '<div style="color:#64748b;font-size:0.65rem;">Key: ' + esc(u.api_key_masked || 'Not set') + ' &bull; ' + (u.last_24h_calls || 0) + ' calls</div>' +
           '</div>';
       }
+      var modelEl = $('copilotTokenModelList');
+      if (modelEl) {
+        var models = Array.isArray(u.by_model) ? u.by_model : [];
+        if (models.length) {
+          modelEl.innerHTML =
+            '<div style="color:#94a3b8;font-size:0.66rem;font-weight:700;margin-bottom:4px;letter-spacing:0.3px;">MODEL RPD UTILISATION (TODAY)</div>' +
+            models.map(function (m) {
+              var used = Number(m.today_calls || 0);
+              var lim = Number(m.rpd_limit || 0);
+              var pct = lim > 0 ? Math.min(100, Math.round((used / lim) * 100)) : (used > 0 ? 100 : 0);
+              var barColor = lim > 0 && used >= lim ? '#f87171' : (pct >= 75 ? '#fbbf24' : '#34d399');
+              var rpdTxt = lim > 0 ? (used + ' / ' + lim + ' RPD') : (used + ' req');
+              var subTok = fmtTok(m.today_tokens || 0) + ' tok';
+              return '<div style="background:rgba(15,23,42,0.85);border:1px solid rgba(148,163,184,0.14);border-radius:7px;padding:5px 8px;margin-bottom:4px;">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-family:var(--font-mono);font-size:0.68rem;">' +
+                  '<span style="color:#e2e8f0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(m.model) + '</span>' +
+                  '<span style="color:' + barColor + ';font-weight:700;white-space:nowrap;">' + rpdTxt + ' <span style="color:#64748b;font-weight:400;">(' + subTok + ')</span></span>' +
+                '</div>' +
+                '<div style="height:4px;border-radius:99px;background:rgba(148,163,184,0.16);margin-top:4px;overflow:hidden;">' +
+                  '<div style="height:100%;width:' + pct + '%;background:' + barColor + ';border-radius:99px;transition:width 0.25s ease;"></div>' +
+                '</div>' +
+              '</div>';
+            }).join('');
+        } else {
+          modelEl.innerHTML = '';
+        }
+      }
       var listEl = $('copilotTokenRecentList');
       if (listEl) {
         var srcs = (u.by_source || []).map(function (s) {
@@ -11627,12 +11655,23 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
           (rotsTotal ? (', ' + rotsTotal + ' rot') : '') +
           (fitsTotal ? (', ' + fitsTotal + ' fit') : '') +
           ' (' + d.elapsed_ms + 'ms)';
-        if (d.llm_error) {
-          _setPolaroidAiStatus('LLM Error (' + d.llm_error + ') — fallback: ' + summary, true);
-          appendMessage('assistant', d.chat_message || ('AI Place LLM Error: ' + d.llm_error + ' | Fallback: ' + summary), 'error');
+        var aiSlots = (typeof d.ai_slots_count === 'number') ? d.ai_slots_count : count;
+        var totalSlots = (typeof d.total_slots_count === 'number') ? d.total_slots_count : count;
+        var fbType = d.fallback_type || (d.llm_error ? 'full_opencv' : (d.all_ai_processed ? 'none' : 'partial_opencv'));
+        if (fbType === 'full_opencv' || d.llm_error) {
+          _setPolaroidAiStatus('Fallback to OpenCV (' + count + ' slot(s)) — ' + d.elapsed_ms + 'ms', true);
+          appendMessage('assistant', d.chat_message || ('⚠ Fallback to OpenCV: ' + summary), 'polaroid-ai-fallback');
+        } else if (fbType === 'partial_opencv') {
+          var missedTxt = (Array.isArray(d.fallback_slots) && d.fallback_slots.length)
+            ? (' — OpenCV fallback on #' + d.fallback_slots.join(', #')) : '';
+          _setPolaroidAiStatus('Partial AI (' + aiSlots + '/' + totalSlots + ')' + missedTxt + ' — ' + d.elapsed_ms + 'ms', true);
+          appendMessage('assistant', d.chat_message || ('⚠ Partial AI (' + aiSlots + '/' + totalSlots + ')' + missedTxt), 'polaroid-ai-partial');
+        } else if (fbType === 'model_failover') {
+          _setPolaroidAiStatus('AI placed ALL slots (' + aiSlots + '/' + totalSlots + ') via fallback model (' + d.ai_engine + ') — ' + d.elapsed_ms + 'ms', false);
+          appendMessage('assistant', d.chat_message || ('✅ AI placed ALL slots (' + aiSlots + '/' + totalSlots + ') via fallback model ' + d.ai_engine), d.ai_engine || 'polaroid-ai');
         } else {
-          _setPolaroidAiStatus(summary, false);
-          appendMessage('assistant', d.chat_message || summary, d.ai_engine || 'polaroid-ai');
+          _setPolaroidAiStatus('AI placed ALL slots (' + aiSlots + '/' + totalSlots + ') — ' + d.elapsed_ms + 'ms', false);
+          appendMessage('assistant', d.chat_message || ('✅ AI placed ALL slots (' + aiSlots + '/' + totalSlots + ') — no fallback needed.'), d.ai_engine || 'polaroid-ai');
         }
         var willSave = !!(autoSave && (st.queueAuto || st.autoAssistant));
         if (willSave && bridge.isOpen()) {
