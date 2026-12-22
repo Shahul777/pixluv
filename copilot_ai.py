@@ -92,6 +92,7 @@ def _normalize_gemini_model(model: str) -> str:
         return "gemini-3.5-flash-lite"
     return m
 
+
 _FACE_LOCAL = threading.local()
 _FACE_LOCK = threading.Lock()
 _FACE_XML_PATH: str | None = None
@@ -3403,20 +3404,22 @@ def _call_gemini_polaroid_vision(
 
     prompt = (
         f"You are an expert Polaroid photo editor framing {len(slot_images)} photos for {variant.upper()} prints.\n"
-        "For EACH [Slot i], inspect all faces/people, subject framing, any wording/designs, and any screenshot/border chrome:\n"
-        "1. faces: integer count of visible human faces (0 if none).\n"
-        "2. box: [ymin, xmin, ymax, xmax] on a 0..1000 scale enclosing ALL visible faces/heads (eyes + forehead + hair) "
-        "or the main hero subject if no face is visible.\n"
+        "For EACH [Slot i], carefully inspect all faces/people/animals/pets/characters, subject framing, illustrative/poster/cartoon/anime designs, nature scenes, messaging app chats, and any screenshot/border chrome:\n"
+        "1. faces: integer count of visible human, anime, cartoon, or animal/pet faces (0 if none).\n"
+        "2. box: [ymin, xmin, ymax, xmax] on a 0..1000 scale enclosing ALL visible faces/heads (humans, anime/cartoon characters, animals/pets — eyes + forehead + hair/ears) "
+        "or the main hero subject (animals, pets, nature landmark, artwork) if no face is visible.\n"
         "3. photo_box: [ymin, xmin, ymax, xmax] (0..1000) ONLY if this image is a mobile gallery / browser / social-media screenshot "
         "(e.g. phone status bar, back arrow, Share/Edit/Bin buttons, Android nav bar, Facebook/Instagram UI, or thick black/white letterbox bars) "
-        "wrapping an inner photo — return the tight box of the INNER PHOTO ONLY excluding all UI bars and borders; otherwise null.\n"
-        "4. is_text_design: true if the main photo itself is a quote, typography, vision-board, poster/card design, infographic, certificate, or collage with text/frames where FILL cropping would cut words/design; "
-        "false for normal camera photos/portraits/scenery (and false for phone screenshot UI text when photo_box is set).\n"
-        "5. keep_full: true if is_text_design=true, OR if cropping to FILL would slice off any face, head, or critical top/bottom subject; "
+        "wrapping an inner photo — return the tight box of the INNER PHOTO ONLY excluding all UI bars and borders; otherwise null. "
+        "IMPORTANT: Always return photo_box=null for WhatsApp chats or ANY messaging app chat screenshots (Instagram DM, Telegram, Snapchat, iMessage, Messenger, SMS, etc.) so the entire chat conversation is shown fully without cropping.\n"
+        "4. is_text_design: true if the image is a WhatsApp chat or ANY messaging app chat screenshot (Instagram DM, Telegram, Snapchat, iMessage, Messenger, SMS, etc.), "
+        "OR a quote, typography, vision-board, poster design, illustrative/graphic design, card design, infographic, certificate, comic panel, or collage with text/frames where FILL cropping would cut words, chat bubbles, or design edges; "
+        "false for normal camera photos/portraits/scenery (and false for phone gallery UI chrome when photo_box is set).\n"
+        "5. keep_full: true if is_text_design=true (including all WhatsApp/messaging app chat screenshots), OR if the image is an illustrative design, poster design, cartoon/anime artwork, "
+        "animal/pet photo, or wide nature scene where cropping to FILL would slice off any face, head, ears, subject, or critical top/bottom/edge content; "
         "false for normal portraits/couples/selfies (and false when photo_box is set so we zoom past screenshot borders).\n\n"
-        'Return ONLY valid JSON: {"slots": [{"i": 0, "faces": 2, "is_text_design": false, "photo_box": null, "box": [80, 260, 420, 680], "keep_full": false}]}'
+        'Return ONLY compact valid JSON matching the schema: {"slots": [{"i": 0, "faces": 2, "is_text_design": false, "photo_box": null, "box": [80, 260, 420, 680], "keep_full": false}]}'
     )
-
 
     parts: list[dict[str, Any]] = [{"text": prompt}]
     for idx, jpg_bytes in slot_images:
@@ -3487,7 +3490,6 @@ def _call_gemini_polaroid_vision(
             return {}, "", " | ".join(errors_seen)
     return {}, "", " | ".join(errors_seen)
 
-
 def _load_habit_lookup() -> dict[str, dict[str, Any]]:
     data = tool_get_learned_habits()
     out: dict[str, dict[str, Any]] = {}
@@ -3508,6 +3510,16 @@ def _mask_secret(secret: str) -> str:
 
 
 _TOKEN_RETENTION_SEC = 24 * 3600
+
+# Free-tier RPD (Requests Per Day) limits shown in Google AI Studio dashboard
+_MODEL_FREE_RPD_LIMITS = {
+    "gemini-3.8-flash": 20,
+    "gemini-flash-latest": 20,
+    "gemini-3.6-flash": 20,
+    "gemini-3.5-flash-lite": 500,
+    "gemini-3.1-flash-lite-preview": 500,
+    "gemini-3.1-flash-lite": 500,
+}
 
 
 def record_gemini_usage(
@@ -3625,6 +3637,50 @@ def get_token_usage_summary() -> dict[str, Any]:
                 ).fetchall()
             ]
 
+            model_rows = conn.execute(
+                """
+                SELECT
+                    model,
+                    COUNT(*) AS last_24h_calls,
+                    SUM(CASE WHEN substr(created_at, 1, 10) = ? THEN 1 ELSE 0 END) AS today_calls,
+                    COALESCE(SUM(CASE WHEN substr(created_at, 1, 10) = ? THEN total_tokens ELSE 0 END), 0) AS today_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS last_24h_tokens
+                FROM token_usage
+                WHERE created_ts >= ? AND model != ''
+                GROUP BY model
+                ORDER BY today_calls DESC, last_24h_calls DESC
+                """,
+                (today_prefix, today_prefix, cutoff_ts),
+            ).fetchall()
+
+            by_model_map: dict[str, dict[str, Any]] = {}
+            for r in model_rows:
+                m_name = str(r["model"] or "").strip()
+                if not m_name:
+                    continue
+                by_model_map[m_name] = {
+                    "model": m_name,
+                    "today_calls": int(r["today_calls"] or 0),
+                    "last_24h_calls": int(r["last_24h_calls"] or 0),
+                    "rpd_limit": _MODEL_FREE_RPD_LIMITS.get(m_name, 0),
+                    "today_tokens": int(r["today_tokens"] or 0),
+                    "last_24h_tokens": int(r["last_24h_tokens"] or 0),
+                }
+            for default_m in ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite-preview", "gemini-3.6-flash"):
+                if default_m not in by_model_map:
+                    by_model_map[default_m] = {
+                        "model": default_m,
+                        "today_calls": 0,
+                        "last_24h_calls": 0,
+                        "rpd_limit": _MODEL_FREE_RPD_LIMITS.get(default_m, 0),
+                        "today_tokens": 0,
+                        "last_24h_tokens": 0,
+                    }
+            by_model = sorted(
+                by_model_map.values(),
+                key=lambda x: (-x["today_calls"], -x["last_24h_calls"], x["model"]),
+            )
+
             recent = [
                 dict(r)
                 for r in conn.execute(
@@ -3653,6 +3709,7 @@ def get_token_usage_summary() -> dict[str, Any]:
         "last_24h_output_tokens": int(row_24h["output_tokens"] or 0),
         "last_24h_thoughts_tokens": int(row_24h["thoughts_tokens"] or 0),
         "last_24h_total_tokens": int(row_24h["total_tokens"] or 0),
+        "by_model": by_model,
         "by_source": by_source,
         "recent": recent,
     }
@@ -3938,10 +3995,10 @@ def route_polaroid_analyze():
     gemini_slots: dict[int, dict[str, Any]] = {}
     ai_model_used = ""
     llm_error = ""
+    encoded_batch: list[tuple[int, bytes]] = []
     slot_dims: dict[int, tuple[int, int]] = {}
     slot_cbxs: dict[int, tuple[float, float, float, float] | None] = {}
     if api_key and cells:
-        encoded_batch: list[tuple[int, bytes]] = []
         for pos, c in enumerate(cells):
             idx = int(c.get("index", pos))
             tname = Path(str(c.get("thumb_name") or "")).name
@@ -3964,6 +4021,9 @@ def route_polaroid_analyze():
                 continue
         if encoded_batch:
             gemini_slots, ai_model_used, llm_error = _call_gemini_polaroid_vision(api_key, model, encoded_batch, variant)
+
+    ai_placed_indices: set[int] = set()
+    ai_placed_lock = threading.Lock()
 
     def _job(pos: int, c: dict[str, Any]) -> None:
         idx = int(c.get("index", pos))
@@ -4011,6 +4071,8 @@ def route_polaroid_analyze():
                     force_fit=is_text_design and (cbox_final is None),
                     content_box=cbox_final,
                 )
+                with ai_placed_lock:
+                    ai_placed_indices.add(idx)
                 return
             except Exception as exc:
                 log.warning("Gemini slot %s parse fallback to OpenCV: %s", pos, exc)
@@ -4040,29 +4102,60 @@ def route_polaroid_analyze():
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     ai_engine = f"gemini:{ai_model_used}" if ai_model_used else "opencv"
     board_label = str(pv_entry.get("label") or pv_entry.get("order_name") or layout_name or "Polaroid Board")
+    total_img_slots = len(encoded_batch) if encoded_batch else len(results)
+    ai_slots_count = len(ai_placed_indices)
+    all_ai_processed = bool(ai_model_used and total_img_slots > 0 and ai_slots_count == total_img_slots)
+    missed_final = [idx + 1 for idx, _ in encoded_batch if idx not in ai_placed_indices]
+    model_failover_used = bool(ai_model_used and llm_error)
+
     faces_total = sum(int(r.get("faces") or 0) for r in results)
     fits_total = sum(1 for r in results if r.get("mode") == "fit")
     border_crops = sum(1 for r in results if "border-cropped" in str(r.get("reason") or "").lower())
+    extra_bits = [f"{faces_total} face(s)", f"{fits_total} fit"]
+    if border_crops:
+        extra_bits.append(f"{border_crops} border-cropped")
+    extra_summary = ", ".join(extra_bits)
 
-    if llm_error and not ai_model_used:
+    if not ai_model_used:
+        fallback_used = True
+        fallback_type = "full_opencv"
+        reason_line = f"- **Reason**: `{llm_error}`" if llm_error else "- **Reason**: No Gemini API key configured."
         chat_message = (
-            f"⚠ **AI Place LLM Error** on `{board_label}` ({variant.upper()}):\n"
-            f"- **Connection Error**: `{llm_error}`\n"
-            f"- **Fallback**: OpenCV framed **{len(results)}** slot(s) ({faces_total} face(s), {fits_total} fit) in `{elapsed_ms}ms`."
+            f"⚠ **Fallback to OpenCV** on `{board_label}` ({variant.upper()}) — **0/{total_img_slots}** slots placed by AI.\n"
+            f"{reason_line}\n"
+            f"- **OpenCV Fallback** framed all **{len(results)}** slot(s): {extra_summary} (`{elapsed_ms}ms`)."
         )
-        hist_engine = "polaroid-ai-error"
-    else:
-        eng_display = f"Gemini Vision (`{ai_model_used}`)" if ai_model_used else "OpenCV (no Gemini key)"
-        extra_bits = [f"{faces_total} face(s)", f"{fits_total} fit"]
-        if border_crops:
-            extra_bits.append(f"{border_crops} border-cropped")
+        hist_engine = "polaroid-ai-fallback"
+    elif all_ai_processed:
+        fallback_used = model_failover_used
+        fallback_type = "model_failover" if model_failover_used else "none"
+        if model_failover_used:
+            status_line = (
+                f"✅ **AI Placed ALL slots** ({ai_slots_count}/{total_img_slots}) via fallback model `{ai_model_used}` "
+                f"(model failover occurred; no OpenCV fallback).\n> *{llm_error}*"
+            )
+        else:
+            status_line = (
+                f"✅ **AI Placed ALL slots** ({ai_slots_count}/{total_img_slots}) via `{ai_model_used}` — no fallback needed."
+            )
         chat_message = (
-            f"✨ **AI Placed** `{board_label}` ({variant.upper()}) via **{eng_display}** — "
-            f"**{len(results)}** slot(s): {', '.join(extra_bits)} (`{elapsed_ms}ms`)."
+            f"✨ **Polaroid AI Place** — `{board_label}` ({variant.upper()})\n"
+            f"{status_line}\n"
+            f"- **Summary**: {extra_summary} (`{elapsed_ms}ms`)."
         )
-        if llm_error:
-            chat_message += f"\n> *Note: {llm_error}*"
         hist_engine = ai_engine
+    else:
+        fallback_used = True
+        fallback_type = "partial_opencv"
+        missed_str = ", ".join(f"#{n}" for n in missed_final)
+        note_line = f"\n> *{llm_error}*" if llm_error else ""
+        chat_message = (
+            f"⚠ **Partial AI + OpenCV Fallback** on `{board_label}` ({variant.upper()})\n"
+            f"- **AI Placed**: **{ai_slots_count}/{total_img_slots}** slot(s) via `{ai_model_used}`.\n"
+            f"- **OpenCV Fallback**: slot(s) {missed_str} used OpenCV fallback.\n"
+            f"- **Summary**: {extra_summary} (`{elapsed_ms}ms`).{note_line}"
+        )
+        hist_engine = "polaroid-ai-partial"
 
     try:
         init_memory_db()
@@ -4082,6 +4175,12 @@ def route_polaroid_analyze():
         "layout_rotate": layout_rotate,
         "ai_engine": ai_engine,
         "board_label": board_label,
+        "all_ai_processed": all_ai_processed,
+        "fallback_used": fallback_used,
+        "fallback_type": fallback_type,
+        "fallback_slots": missed_final,
+        "ai_slots_count": ai_slots_count,
+        "total_slots_count": total_img_slots,
         "llm_error": llm_error if not ai_model_used else "",
         "llm_warning": llm_error if ai_model_used else "",
         "chat_message": chat_message,
@@ -4089,7 +4188,6 @@ def route_polaroid_analyze():
         "placements": results,
         "token_usage": get_token_usage_summary(),
     })
-
 
 @copilot_bp.route("/fs/inspect", methods=["GET"])
 def route_fs_inspect():
