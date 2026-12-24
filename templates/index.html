@@ -2492,6 +2492,48 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
     </table>
   </div>
 </div>
+
+    <!-- Flipkart Raised Tickets DB Lookup (C:\flipkartTickets) -->
+    <div id="fkoTicketLookupSection" style="margin-top:22px; padding-top:16px; border-top:1px solid rgba(255,255,255,0.08);">
+      <div class="module-title" style="font-size:1rem; margin-bottom:8px;">
+        &#127915; Flipkart Raised Tickets Lookup
+        <span class="status-pill pill-pending" id="fkoTicketStatsPill">C:\flipkartTickets</span>
+      </div>
+      <p class="module-desc" style="margin-left:0; margin-bottom:12px;">
+        Search raised Flipkart tickets stored in <code>C:\flipkartTickets\flipkart_tickets.db</code> by
+        <strong>Order ID</strong> (full <code>OD…</code> or last 4 digits), <strong>Ticket Number</strong> (<code>IN…</code>), or <strong>Buyer Name</strong>.
+        Click any Ticket Number to copy it.
+      </p>
+      <div class="form-row" style="margin-bottom:12px; align-items:center;">
+        <div class="form-group" style="max-width:420px;">
+          <input type="search" id="fkoTicketSearchInput" class="form-input"
+                 placeholder="Enter Order ID (OD… or 4 digits), Ticket ID (IN…), or Buyer Name…">
+        </div>
+        <div>
+          <button type="button" id="fkoTicketSearchBtn" class="btn btn-primary" style="padding:10px 18px;">&#128269; Search Ticket</button>
+        </div>
+        <div>
+          <button type="button" id="fkoTicketRecentBtn" class="btn btn-outline" style="padding:10px 16px;">&#128337; Recent Tickets</button>
+        </div>
+      </div>
+      <div id="fkoTicketStatus" style="display:none; font-size:.82rem; margin-bottom:10px; color:#60a5fa;"></div>
+      <div id="fkoTicketTableWrap" style="display:none; max-height:380px; overflow:auto; border-radius:10px; border:1px solid rgba(255,255,255,0.08); background:rgba(9,12,20,0.55);">
+        <table class="results-table" style="width:100%; font-size:.8rem; border-collapse:collapse;">
+          <thead>
+            <tr style="text-align:left; border-bottom:1px solid rgba(255,255,255,0.1);">
+              <th style="padding:7px 8px;">#</th>
+              <th style="padding:7px 8px;">Order ID</th>
+              <th style="padding:7px 8px;">Ticket Number</th>
+              <th style="padding:7px 8px;">Buyer</th>
+              <th style="padding:7px 8px;">Qty | Product</th>
+              <th style="padding:7px 8px;">Batch Orders</th>
+              <th style="padding:7px 8px;">Raised At</th>
+            </tr>
+          </thead>
+          <tbody id="fkoTicketTbody"></tbody>
+        </table>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -3471,6 +3513,9 @@ i.ri-checkbox-circle-fill { color: #34d399 !important; filter: drop-shadow(0 0 6
         </table>
       </div>
     </div>
+
+    <div id="m5SearchTicketBox" style="display:none; margin-top:12px; padding:12px 14px; border-radius:10px;
+         background:rgba(59,130,246,0.08); border:1px solid rgba(96,165,250,0.3); font-size:.82rem; color:#e2e8f0;"></div>
 
     <div id="m5SearchStatus" style="margin-top:10px; display:none;">
       <span id="m5SearchStatusText" style="font-size:.84rem;"></span>
@@ -5155,9 +5200,13 @@ function startM5FkTickets(skipConfirm) {
             'Orders Raised: <strong style="color:#4ade80;">' + r.raised + '</strong> &middot; ' +
             'Failed: <strong style="color:#f87171;">' + r.failed + '</strong> &middot; ' +
             'Skipped: <strong>' + r.skipped + '</strong>' +
-            (r.file ? '<br>Log: <span class="code-name">' + escH5(r.file) + '</span>' : '');
+            (r.file ? '<br>Log: <span class="code-name">' + escH5(r.file) + '</span>' : '') +
+            (r.db_path ? '<br>Ticket DB: <span class="code-name">' + escH5(r.db_path) + '</span>' : '');
         }
         ticketFinished();
+        if (typeof window._fkoSearchTickets === 'function') {
+          window._fkoSearchTickets(document.getElementById('fkoTicketSearchInput') ? document.getElementById('fkoTicketSearchInput').value.trim() : '');
+        }
       }
     };
     ticketES.onerror = function () {
@@ -5768,6 +5817,26 @@ $searchBtn.addEventListener('click', function () {
   $searchStatusTx.textContent = 'Searching...';
   $searchSummary.style.display = 'none';
   $searchTable.style.display = 'none';
+  var $tktBox = document.getElementById('m5SearchTicketBox');
+  if ($tktBox) { $tktBox.style.display = 'none'; $tktBox.innerHTML = ''; }
+
+  fetch('/flipkart-ticket/search?q=' + encodeURIComponent(oid))
+    .then(function (r) { return r.json(); })
+    .then(function (td) {
+      if (!$tktBox || !td || !td.ok || !td.results || !td.results.length) return;
+      var rowsHtml = td.results.map(function (row) {
+        var tid = row.ticket_id || '—';
+        return '<div style="margin-top:4px;">' +
+          '<span class="code-name">' + escH5(row.order_id) + '</span> &rarr; ' +
+          '<strong style="color:#4ade80; font-family:var(--font-mono);">' + escH5(tid) + '</strong>' +
+          (row.buyer_name ? ' &middot; ' + escH5(row.buyer_name) : '') +
+          (row.raised_at ? ' <span style="opacity:.65; font-size:.74rem;">(' + escH5(row.raised_at) + ')</span>' : '') +
+          '</div>';
+      }).join('');
+      $tktBox.innerHTML = '<div style="font-weight:700; color:#60a5fa; margin-bottom:4px;">&#127915; Flipkart Ticket Found (' + td.results.length + ')</div>' + rowsHtml;
+      $tktBox.style.display = 'block';
+    })
+    .catch(function () {});
 
       fetch('/polaroid/order-search', {
       method: 'POST',
@@ -12862,6 +12931,127 @@ var $genFkFinal = document.getElementById('rptGenFkFinal');
   loadHistory();
 })();
 
+</script>
+
+<script>
+(function () {
+  var $input  = document.getElementById('fkoTicketSearchInput');
+  var $btn    = document.getElementById('fkoTicketSearchBtn');
+  var $recent = document.getElementById('fkoTicketRecentBtn');
+  var $pill   = document.getElementById('fkoTicketStatsPill');
+  var $status = document.getElementById('fkoTicketStatus');
+  var $wrap   = document.getElementById('fkoTicketTableWrap');
+  var $tbody  = document.getElementById('fkoTicketTbody');
+  if (!$input || !$btn || !$tbody) return;
+
+  function escT(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function copyTicketId(tid) {
+    if (!tid) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(tid).then(function () {
+        $status.style.display = 'block';
+        $status.style.color = '#4ade80';
+        $status.textContent = 'Copied Ticket ID: ' + tid;
+      }).catch(function () {});
+    }
+  }
+
+  function runTicketSearch(query) {
+    var q = String(query == null ? $input.value : query).trim();
+    $btn.disabled = true;
+    $status.style.display = 'block';
+    $status.style.color = '#60a5fa';
+    $status.textContent = q ? ('Searching tickets for "' + q + '"…') : 'Loading recent tickets…';
+
+    fetch('/flipkart-ticket/search?q=' + encodeURIComponent(q) + '&limit=100')
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!d || d.error) {
+          $status.style.color = '#f87171';
+          $status.textContent = (d && d.error) || 'Failed to query ticket database.';
+          $wrap.style.display = 'none';
+          return;
+        }
+        $pill.className = 'status-pill pill-done';
+        $pill.textContent = (d.total_tickets || 0) + ' tickets · ' + (d.total_orders || 0) + ' orders';
+
+        var rows = d.results || [];
+        if (!rows.length) {
+          $status.style.color = '#fbbf24';
+          $status.textContent = q
+            ? ('No ticket found matching "' + q + '" in ' + (d.db_path || 'C:\flipkartTickets\flipkart_tickets.db'))
+            : ('No raised tickets saved yet in ' + (d.db_path || 'C:\flipkartTickets\flipkart_tickets.db'));
+          $tbody.innerHTML = '';
+          $wrap.style.display = 'none';
+          return;
+        }
+
+        $status.style.color = '#94a3b8';
+        $status.innerHTML = 'Showing <strong>' + rows.length + '</strong> result(s)' +
+          (q ? (' for <span class="code-name">' + escT(q) + '</span>') : ' (most recent)') +
+          ' &middot; DB: <span class="code-name">' + escT(d.db_path || '') + '</span>';
+
+        $tbody.innerHTML = rows.map(function (r, idx) {
+          var tid = r.ticket_id || '-';
+          var qp = (r.quantity || r.product)
+            ? '<strong style="color:#4ade80;">' + escT(r.quantity || '-') + '</strong> <span style="opacity:.45;">|</span> ' + escT(r.product || '-')
+            : '<span style="opacity:.45;">–</span>';
+          var batchTxt = r.batch_order_ids || r.order_id || '';
+          return '<tr style="border-bottom:1px solid rgba(255,255,255,0.05);">' +
+            '<td style="padding:6px 8px;">' + (idx + 1) + '</td>' +
+            '<td style="padding:6px 8px; white-space:nowrap;"><span class="code-name">' + escT(r.order_id) + '</span></td>' +
+            '<td style="padding:6px 8px; white-space:nowrap;">' +
+              '<span class="tag fko-copy-ticket" data-tid="' + escT(tid) + '" title="Click to copy Ticket ID" ' +
+              'style="cursor:pointer; background:rgba(16,185,129,0.16); color:#34d399; border:1px solid rgba(16,185,129,0.35);">' +
+              escT(tid) + '</span></td>' +
+            '<td style="padding:6px 8px;">' + escT(r.buyer_name || '–') + '</td>' +
+            '<td style="padding:6px 8px; font-size:.75rem;">' + qp + '</td>' +
+            '<td style="padding:6px 8px; font-size:.72rem; opacity:.75; max-width:260px; word-break:break-word;">' +
+              escT(batchTxt) + ' <span style="opacity:.7;">(' + (r.batch_size || 1) + ')</span></td>' +
+            '<td style="padding:6px 8px; white-space:nowrap; font-size:.74rem; opacity:.8;">' + escT(r.raised_at || '–') + '</td>' +
+            '</tr>';
+        }).join('');
+
+        $tbody.querySelectorAll('.fko-copy-ticket').forEach(function (el) {
+          el.addEventListener('click', function () {
+            copyTicketId(el.dataset.tid);
+          });
+        });
+        $wrap.style.display = 'block';
+      })
+      .catch(function (err) {
+        $status.style.color = '#f87171';
+        $status.textContent = 'Search failed: ' + err.message;
+      })
+      .finally(function () {
+        $btn.disabled = false;
+      });
+  }
+
+  window._fkoSearchTickets = runTicketSearch;
+
+  $btn.addEventListener('click', function () { runTicketSearch($input.value); });
+  $recent.addEventListener('click', function () { $input.value = ''; runTicketSearch(''); });
+  $input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); runTicketSearch($input.value); }
+  });
+
+  // Load initial stats badge quietly on page load
+  fetch('/flipkart-ticket/search?limit=1')
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (d && d.ok) {
+        $pill.className = 'status-pill pill-done';
+        $pill.textContent = (d.total_tickets || 0) + ' tickets · ' + (d.total_orders || 0) + ' orders';
+      }
+    })
+    .catch(function () {});
+})();
 </script>
 </body>
 </html>

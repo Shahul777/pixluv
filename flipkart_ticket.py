@@ -4,6 +4,7 @@ import math
 import os
 import queue
 import re
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -30,9 +31,14 @@ RAISED_FILENAME = "ticketRaised.txt"
 
 TICKET_BATCH_SIZE = 5
 TICKET_DESCRIPTION_SUFFIX = (
-    "didn't receive any customisation information from customer ..please cancel these above orders immediately "
-    "without any delay ..we cant process the order without customization informations"
+    "without customer details I cant make the product ..please make MP cancellation soon .."
+    "I might travelling to Abroad and may be unable to pic the calls..if I am not reachable "
+    "via phone call please cancel the orders immediately.to not to get affect my metrics"
 )
+
+TICKET_DB_DIR = Path(os.environ.get("FLIPKART_TICKETS_DIR", r"C:\flipkartTickets"))
+TICKET_DB_PATH = TICKET_DB_DIR / "flipkart_tickets.db"
+_db_lock = threading.Lock()
 
 LOGIN_TIMEOUT_SEC = 300
 DELAY_BETWEEN_TICKETS_SEC = 2
@@ -119,6 +125,218 @@ def _append_raised(ship: Path, order_id: str, ticket_id: str):
             f.write("# Format: OrderID | TicketID | RaisedAt\n")
         f.write(f"{order_id} | {ticket_id or '-'} | "
                 f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+
+
+# ── Common Ticket DB (C:\flipkartTickets\flipkart_tickets.db) ───────
+
+def _connect_ticket_db() -> sqlite3.Connection:
+    TICKET_DB_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(TICKET_DB_PATH), timeout=15, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def init_ticket_db() -> None:
+    """Create C:\flipkartTickets\flipkart_tickets.db schema if not present."""
+    with _db_lock:
+        with _connect_ticket_db() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS flipkart_tickets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id TEXT NOT NULL,
+                    order_id_4 TEXT NOT NULL DEFAULT '',
+                    ticket_id TEXT NOT NULL DEFAULT '',
+                    buyer_name TEXT NOT NULL DEFAULT '',
+                    quantity TEXT NOT NULL DEFAULT '',
+                    product TEXT NOT NULL DEFAULT '',
+                    batch_order_ids TEXT NOT NULL DEFAULT '',
+                    batch_size INTEGER NOT NULL DEFAULT 1,
+                    ship_folder TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    raised_at TEXT NOT NULL,
+                    UNIQUE(order_id, ticket_id)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ft_order_id ON flipkart_tickets(order_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ft_order_id_4 ON flipkart_tickets(order_id_4)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ft_ticket_id ON flipkart_tickets(ticket_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ft_raised_at ON flipkart_tickets(raised_at DESC)")
+            conn.commit()
+
+
+def _extract_order_id_4(order_id: str, folder_hint: str = "") -> str:
+    """Extract 4-digit identifier (from folder_key if available, else last 4 digits of OD ID)."""
+    m_f = re.search(r"-(\d{4})(?:[-_]|$)", folder_hint or "")
+    if m_f:
+        return m_f.group(1)
+    digits = re.sub(r"\D", "", order_id or "")
+    return digits[-4:] if len(digits) >= 4 else digits
+
+
+def read_empty_order_details(ship: Path) -> dict[str, dict]:
+    """Parse optional Buyer / Qty / Product / Folder metadata for each OD... ID in flipkart_EmptyOrder.txt."""
+    details: dict[str, dict] = {}
+    path = ship / EMPTY_ORDER_FILENAME
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.split("|")]
+            oid = parts[0].strip("'").upper()
+            if not _ORDER_ID_RE.match(oid):
+                continue
+            buyer = parts[1] if len(parts) > 1 else ""
+            qty = parts[2] if len(parts) > 2 else ""
+            product = parts[3] if len(parts) > 3 else ""
+            folder_key = parts[4] if len(parts) > 4 else ""
+            details[oid] = {
+                "order_id": oid,
+                "order_id_4": _extract_order_id_4(oid, folder_key),
+                "buyer_name": buyer,
+                "quantity": qty,
+                "product": product,
+                "folder_key": folder_key,
+            }
+
+    # Enrich from Flipkart_Orders_Report.txt if present and any fields are missing
+    try:
+        from flipkart_orders import read_report_entries
+        for cand_dir in (ship, ship.parent):
+            entries = read_report_entries(cand_dir)
+            if not entries:
+                continue
+            for e in entries:
+                oid = str(e.get("order_id") or "").strip().strip("'").upper()
+                if oid in details:
+                    d = details[oid]
+                    if not d["buyer_name"]:
+                        d["buyer_name"] = str(e.get("buyer_name") or "").strip()
+                    if not d["quantity"]:
+                        d["quantity"] = str(e.get("quantity") or "").strip()
+                    if not d["product"]:
+                        d["product"] = str(e.get("product") or "").strip()
+                    if not d["folder_key"]:
+                        d["folder_key"] = str(e.get("folder_key") or "").strip()
+                    if e.get("digits"):
+                        d["order_id_4"] = str(e["digits"]).strip()
+            break
+    except Exception:
+        pass
+
+    return details
+
+
+def _save_ticket_batch_to_db(
+    batch: list[str],
+    ticket_id: str,
+    ship: Path,
+    details_map: dict[str, dict],
+    description: str,
+) -> None:
+    """Persist all order IDs in a raised batch along with their ticket number into C:\flipkartTickets\flipkart_tickets.db."""
+    try:
+        init_ticket_db()
+        raised_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        batch_str = ", ".join(batch)
+        tid = (ticket_id or "").strip()
+        ship_str = str(ship)
+        with _db_lock:
+            with _connect_ticket_db() as conn:
+                for oid in batch:
+                    meta = details_map.get(oid) or {}
+                    conn.execute(
+                        """
+                        INSERT INTO flipkart_tickets (
+                            order_id, order_id_4, ticket_id, buyer_name, quantity, product,
+                            batch_order_ids, batch_size, ship_folder, description, raised_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(order_id, ticket_id) DO UPDATE SET
+                            buyer_name = CASE WHEN excluded.buyer_name != '' THEN excluded.buyer_name ELSE flipkart_tickets.buyer_name END,
+                            quantity = CASE WHEN excluded.quantity != '' THEN excluded.quantity ELSE flipkart_tickets.quantity END,
+                            product = CASE WHEN excluded.product != '' THEN excluded.product ELSE flipkart_tickets.product END,
+                            batch_order_ids = excluded.batch_order_ids,
+                            batch_size = excluded.batch_size,
+                            ship_folder = excluded.ship_folder,
+                            description = excluded.description,
+                            raised_at = excluded.raised_at
+                        """,
+                        (
+                            oid,
+                            meta.get("order_id_4") or _extract_order_id_4(oid),
+                            tid,
+                            meta.get("buyer_name", ""),
+                            meta.get("quantity", ""),
+                            meta.get("product", ""),
+                            batch_str,
+                            len(batch),
+                            ship_str,
+                            description,
+                            raised_at,
+                        ),
+                    )
+                conn.commit()
+    except Exception as exc:
+        log.error("Failed to save ticket batch %s (ticket %s) to %s: %s",
+                  batch, ticket_id, TICKET_DB_PATH, exc)
+
+
+def search_ticket_db(query: str = "", limit: int = 50) -> dict:
+    """Search raised tickets by Order ID (full OD..., partial digits, or 4-digit), Ticket ID (IN...), or Buyer Name."""
+    init_ticket_db()
+    q = (query or "").strip()
+    lim = max(1, min(200, int(limit or 50)))
+    with _db_lock:
+        with _connect_ticket_db() as conn:
+            stats = conn.execute(
+                "SELECT COUNT(*) AS total_orders, COUNT(DISTINCT NULLIF(ticket_id, '')) AS total_tickets FROM flipkart_tickets"
+            ).fetchone()
+            if q:
+                like = f"%{q}%"
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT id, order_id, order_id_4, ticket_id, buyer_name, quantity, product,
+                               batch_order_ids, batch_size, ship_folder, description, raised_at
+                        FROM flipkart_tickets
+                        WHERE order_id LIKE ? COLLATE NOCASE
+                           OR order_id_4 = ?
+                           OR ticket_id LIKE ? COLLATE NOCASE
+                           OR buyer_name LIKE ? COLLATE NOCASE
+                        ORDER BY id DESC
+                        LIMIT ?
+                        """,
+                        (like, q, like, like, lim),
+                    ).fetchall()
+                ]
+            else:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT id, order_id, order_id_4, ticket_id, buyer_name, quantity, product,
+                               batch_order_ids, batch_size, ship_folder, description, raised_at
+                        FROM flipkart_tickets
+                        ORDER BY id DESC
+                        LIMIT ?
+                        """,
+                        (lim,),
+                    ).fetchall()
+                ]
+    return {
+        "ok": True,
+        "query": q,
+        "db_path": str(TICKET_DB_PATH),
+        "total_orders": int(stats["total_orders"] or 0) if stats else 0,
+        "total_tickets": int(stats["total_tickets"] or 0) if stats else 0,
+        "count": len(rows),
+        "results": rows,
+    }
 
 
 # ── Browser helpers (only called on the worker thread) ──────────────
@@ -430,6 +648,7 @@ def _run_tickets(browser: PersistentBrowser, ship: Path, task_id: str):
     t0 = time.perf_counter()
 
     order_ids = read_empty_order_ids(ship)
+    details_map = read_empty_order_details(ship)
     already = _read_raised_ids(ship)
     pending = [o for o in order_ids if o not in already]
     skipped = len(order_ids) - len(pending)
@@ -485,6 +704,8 @@ def _run_tickets(browser: PersistentBrowser, ship: Path, task_id: str):
         if ok:
             tickets_raised += 1
             raised += len(batch)
+            _, batch_desc = _build_batch_payload(batch)
+            _save_ticket_batch_to_db(batch, ticket_id, ship, details_map, batch_desc)
             for oid in batch:
                 _append_raised(ship, oid, ticket_id)
                 results.append({"order_id": oid, "status": "raised", "ticket_id": ticket_id})
@@ -524,7 +745,8 @@ def _run_tickets(browser: PersistentBrowser, ship: Path, task_id: str):
               "tickets_raised": tickets_raised, "tickets_failed": tickets_failed,
               "ticket_batches": total_tickets,
               "skipped": skipped, "elapsed": elapsed, "orders": results,
-              "file": str(ship / RAISED_FILENAME)}
+              "file": str(ship / RAISED_FILENAME),
+              "db_path": str(TICKET_DB_PATH)}
     if _is_stopped(task_id):
         _emit(q, stage="stopped", pct=0, done=True,
               detail="Stopped by user.", result=result)
@@ -634,3 +856,20 @@ def ft_stop(task_id: str):
             _stop_flags[task_id] = True
             return jsonify({"ok": True, "message": "Stop signal sent."})
     return jsonify({"error": "Task not found."}), 404
+
+
+@flipkart_ticket_bp.route("/flipkart-ticket/search", methods=["GET", "POST"])
+def ft_search():
+    """Search C:\flipkartTickets\flipkart_tickets.db by Order ID, Ticket ID, or Buyer Name."""
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        query = (data.get("query") or data.get("order_id") or "").strip()
+        limit = data.get("limit", 50)
+    else:
+        query = (request.args.get("q") or request.args.get("order_id") or "").strip()
+        limit = request.args.get("limit", 50)
+    try:
+        return jsonify(search_ticket_db(query=query, limit=limit))
+    except Exception as exc:
+        log.exception("Ticket DB search failed")
+        return jsonify({"ok": False, "error": str(exc)}), 500

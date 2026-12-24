@@ -2566,7 +2566,7 @@ def _process_order(page, order: dict, oi: int, total_orders: int, pct: int,
 # logged in with the main browser's cookies (storage_state).  The main
 # logged-in tab works through the same order queue alongside them.
 # Override the tab count with the AMAZON_DL_TABS environment variable.
-_MAX_PARALLEL_TABS = max(1, int(os.environ.get("AMAZON_DL_TABS", "3") or 3))
+_MAX_PARALLEL_TABS = max(1, int(os.environ.get("AMAZON_DL_TABS", "4") or 4))
 _TAB_LAUNCH_STAGGER_SEC = 0.7
 
 

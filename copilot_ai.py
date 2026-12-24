@@ -2918,8 +2918,729 @@ def _run_local_agent_engine(
     return "\n".join(lines), actions, "local-engine"
 
 
-# ── Hybrid Gemini Vision + OpenCV Polaroid Auto-Framer ───────────────────
+# ── Hybrid Gemini Vision + Local YuNet ONNX Polaroid Auto-Framer ─────────
 _EXTRA_CASCADES: dict[str, str] = {}
+_YUNET_MODEL_PATH: str | None = None
+_YUNET_INIT_TRIED = False
+_U2NETP_MODEL_PATH: str | None = None
+_U2NETP_INIT_TRIED = False
+_U2NETP_SESSION: Any = None
+_U2NETP_INPUT_NAME: str = ""
+_U2NETP_LOCK = threading.Lock()
+
+
+def _resolve_yunet_model_path() -> str | None:
+    """Locate local face_detection_yunet_2023mar.onnx inside models/ or project root."""
+    global _YUNET_MODEL_PATH, _YUNET_INIT_TRIED
+    if _YUNET_INIT_TRIED:
+        return _YUNET_MODEL_PATH
+    with _FACE_LOCK:
+        if _YUNET_INIT_TRIED:
+            return _YUNET_MODEL_PATH
+        candidates = [
+            ROOT_DIR / "models" / "face_detection_yunet_2023mar.onnx",
+            ROOT_DIR / "face_detection_yunet_2023mar.onnx",
+        ]
+        models_dir = ROOT_DIR / "models"
+        if models_dir.is_dir():
+            for p in sorted(models_dir.glob("face_detection_yunet*.onnx")):
+                if p not in candidates:
+                    candidates.append(p)
+        for cand in candidates:
+            if cand.is_file():
+                _YUNET_MODEL_PATH = str(cand)
+                break
+        _YUNET_INIT_TRIED = True
+    return _YUNET_MODEL_PATH
+
+
+def _get_yunet_detector():
+    """Return a thread-local OpenCV FaceDetectorYN instance (safe for ThreadPoolExecutor)."""
+    det = getattr(_FACE_LOCAL, "yunet", None)
+    if det is not None:
+        return det
+    if getattr(_FACE_LOCAL, "yunet_unavailable", False):
+        return None
+
+    model_path = _resolve_yunet_model_path()
+    if not model_path:
+        _FACE_LOCAL.yunet_unavailable = True
+        return None
+    try:
+        import cv2
+
+        if not hasattr(cv2, "FaceDetectorYN"):
+            _FACE_LOCAL.yunet_unavailable = True
+            return None
+        with _FACE_LOCK:
+            try:
+                cv2.ocl.setUseOpenCL(False)
+            except Exception:
+                pass
+        det = cv2.FaceDetectorYN.create(
+            model_path,
+            "",
+            (320, 320),
+            0.65,
+            0.30,
+            5000,
+        )
+        _FACE_LOCAL.yunet = det
+        return det
+    except Exception as exc:
+        log.warning("YuNet ONNX initialization failed (%s): %s", model_path, exc)
+        _FACE_LOCAL.yunet_unavailable = True
+        return None
+
+
+def _detect_yunet_head_boxes(
+    bgr_img: Any,
+    score_thresh: float = 0.65,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Run local YuNet ONNX on an upright BGR image and return per-face head-safe boxes.
+
+    Each returned item contains normalized [0..1] head-safe coordinates (expanded per face
+    for forehead/hair + chin/ears BEFORE unioning) plus face center and confidence score.
+    Background bystanders (< 35% of largest foreground face height) are filtered out.
+    """
+    import cv2
+
+    det = _get_yunet_detector()
+    if det is None:
+        return False, []
+    if bgr_img is None or getattr(bgr_img, "size", 0) == 0:
+        return True, []
+
+    orig_h, orig_w = bgr_img.shape[:2]
+    if orig_h < 20 or orig_w < 20:
+        return True, []
+
+    min_side = min(orig_h, orig_w)
+    max_side = max(orig_h, orig_w)
+    scale = 1.0
+    if min_side < 320:
+        scale = min(320.0 / float(min_side), 960.0 / float(max_side))
+    elif max_side > 1024:
+        scale = 1024.0 / float(max_side)
+
+    if abs(scale - 1.0) > 0.05:
+        work_w = max(32, int(round(orig_w * scale)))
+        work_h = max(32, int(round(orig_h * scale)))
+        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        work = cv2.resize(bgr_img, (work_w, work_h), interpolation=interp)
+    else:
+        scale = 1.0
+        work = bgr_img
+        work_h, work_w = orig_h, orig_w
+
+    try:
+        det.setInputSize((work_w, work_h))
+        _, raw_faces = det.detect(work)
+    except Exception as exc:
+        log.debug("YuNet detect error: %s", exc)
+        return True, []
+
+    if raw_faces is None or len(raw_faces) == 0:
+        return True, []
+
+    parsed: list[dict[str, Any]] = []
+    for row in raw_faces:
+        fx = float(row[0]) / scale
+        fy = float(row[1]) / scale
+        fw = float(row[2]) / scale
+        fh = float(row[3]) / scale
+        score = float(row[14]) if len(row) >= 15 else 1.0
+        if score < score_thresh:
+            continue
+        if fw * scale < 10.0 or fh * scale < 10.0:
+            continue
+        fx = max(0.0, min(float(orig_w - 1), fx))
+        fy = max(0.0, min(float(orig_h - 1), fy))
+        fw = max(1.0, min(float(orig_w) - fx, fw))
+        fh = max(1.0, min(float(orig_h) - fy, fh))
+        upright_lm = False
+        if len(row) >= 14:
+            re_y = float(row[5]) / scale
+            le_y = float(row[7]) / scale
+            rm_y = float(row[11]) / scale
+            lm_y = float(row[13]) / scale
+            avg_eye_y = 0.5 * (re_y + le_y)
+            avg_mouth_y = 0.5 * (rm_y + lm_y)
+            upright_lm = avg_eye_y < (avg_mouth_y - 0.08 * fh)
+        parsed.append({
+            "x": fx,
+            "y": fy,
+            "w": fw,
+            "h": fh,
+            "score": score,
+            "upright_landmarks": upright_lm,
+        })
+
+    if not parsed:
+        return True, []
+
+    # Filter out distant background bystanders in street/wedding/beach photos
+    if len(parsed) >= 2:
+        heights = sorted(p["h"] for p in parsed)
+        max_h = heights[-1]
+        med_h = heights[len(heights) // 2]
+        similar_group = sum(1 for h_val in heights if h_val >= 0.45 * med_h) >= 4
+        if not similar_group:
+            filtered = [p for p in parsed if p["h"] >= 0.35 * max_h]
+            if filtered:
+                parsed = filtered
+
+    # Expand each face individually into a head-safe box (forehead + hair + ears + chin)
+    out_boxes: list[dict[str, Any]] = []
+    inv_w = 1.0 / float(orig_w)
+    inv_h = 1.0 / float(orig_h)
+    for p in parsed:
+        fx, fy, fw, fh = p["x"], p["y"], p["w"], p["h"]
+        hx0 = max(0.0, (fx - 0.16 * fw) * inv_w)
+        hy0 = max(0.0, (fy - 0.38 * fh) * inv_h)
+        hx1 = min(1.0, (fx + 1.16 * fw) * inv_w)
+        hy1 = min(1.0, (fy + 1.16 * fh) * inv_h)
+        out_boxes.append({
+            "hx0": hx0,
+            "hy0": hy0,
+            "hx1": hx1,
+            "hy1": hy1,
+            "cx": (fx + 0.5 * fw) * inv_w,
+            "cy": (fy + 0.5 * fh) * inv_h,
+            "fh_norm": fh * inv_h,
+            "score": round(p["score"], 3),
+            "upright_landmarks": bool(p.get("upright_landmarks", False)),
+        })
+    return True, out_boxes
+
+
+def _detect_yunet_with_180_fix(
+    work_bgr: Any,
+) -> tuple[bool, list[dict[str, Any]], Any, bool]:
+    """Run YuNet at 0° first; ONLY if 0 faces are found, test 180° flip for upside-down humans.
+
+    Never tests 90° or 270°, so sideways or left/right-facing bodies are never touched.
+    Requires high confidence (>= 0.78) AND upright eye-above-mouth landmarks to confirm flip.
+    Returns (yunet_ok, faces_list, upright_bgr, was_flipped_180).
+    """
+    import cv2
+
+    y_ok, y_faces = _detect_yunet_head_boxes(work_bgr, score_thresh=0.65)
+    if not y_ok or y_faces:
+        return y_ok, y_faces, work_bgr, False
+
+    flipped = cv2.rotate(work_bgr, cv2.ROTATE_180)
+    _, f_faces = _detect_yunet_head_boxes(flipped, score_thresh=0.78)
+    confirmed = [f for f in f_faces if f.get("upright_landmarks") and f.get("score", 0.0) >= 0.78]
+    if confirmed:
+        return True, f_faces, flipped, True
+    return True, [], work_bgr, False
+
+
+def _union_yunet_head_boxes(
+    faces: list[dict[str, Any]],
+    clip_box: tuple[float, float, float, float] | None = None,
+) -> tuple[int, tuple[float, float, float, float] | None]:
+    """Union per-face head-safe boxes, optionally ignoring detections outside screenshot clip_box."""
+    if not faces:
+        return 0, None
+    kept = faces
+    if clip_box is not None:
+        cx0, cy0, cx1, cy1 = clip_box
+        kept = [
+            f for f in faces
+            if cx0 <= f["cx"] <= cx1 and cy0 <= f["cy"] <= cy1
+        ]
+    if not kept:
+        return 0, None
+    ux0 = min(f["hx0"] for f in kept)
+    uy0 = min(f["hy0"] for f in kept)
+    ux1 = max(f["hx1"] for f in kept)
+    uy1 = max(f["hy1"] for f in kept)
+    if clip_box is not None:
+        cx0, cy0, cx1, cy1 = clip_box
+        ux0 = max(cx0, ux0)
+        uy0 = max(cy0, uy0)
+        ux1 = min(cx1, ux1)
+        uy1 = min(cy1, uy1)
+    return len(kept), (ux0, uy0, ux1, uy1)
+
+
+def _fuse_gemini_and_yunet_boxes(
+    gemini_box: tuple[float, float, float, float] | None,
+    gemini_faces: int,
+    yunet_union: tuple[float, float, float, float] | None,
+    yunet_faces: int,
+) -> tuple[tuple[float, float, float, float] | None, int, bool, bool]:
+    """Fuse Gemini semantic subject box with YuNet exact head-safe union before solving.
+
+    Returns (fused_box, effective_faces_count, box_is_face, box_already_padded).
+    """
+    eff_faces = max(int(gemini_faces or 0), int(yunet_faces or 0))
+    if yunet_union is not None and gemini_box is not None:
+        gx0, gy0, gx1, gy1 = gemini_box
+        g_sx = max(0.04, gx1 - gx0)
+        g_sy = max(0.04, gy1 - gy0)
+        if gemini_faces > 0:
+            gp_x0 = max(0.0, gx0 - g_sx * 0.12)
+            gp_y0 = max(0.0, gy0 - g_sy * 0.24)
+            gp_x1 = min(1.0, gx1 + g_sx * 0.12)
+            gp_y1 = min(1.0, gy1 + g_sy * 0.14)
+        else:
+            gp_x0 = max(0.0, gx0 - g_sx * 0.08)
+            gp_y0 = max(0.0, gy0 - g_sy * 0.08)
+            gp_x1 = min(1.0, gx1 + g_sx * 0.08)
+            gp_y1 = min(1.0, gy1 + g_sy * 0.08)
+        yx0, yy0, yx1, yy1 = yunet_union
+        fused = (
+            min(yx0, gp_x0),
+            min(yy0, gp_y0),
+            max(yx1, gp_x1),
+            max(yy1, gp_y1),
+        )
+        return fused, eff_faces, True, True
+    if yunet_union is not None:
+        return yunet_union, eff_faces, True, True
+    return gemini_box, int(gemini_faces or 0), int(gemini_faces or 0) > 0, False
+
+
+def _verify_and_adjust_placement(
+    placement: dict[str, Any],
+    orig_w: int,
+    orig_h: int,
+    frame_w: float,
+    frame_h: float,
+    layout_rotate: bool,
+    yunet_union: tuple[float, float, float, float] | None,
+    yunet_faces: int,
+    gemini_faces: int,
+    force_full_fit: bool,
+) -> tuple[dict[str, Any], str]:
+    """Post-placement deterministic verifier comparing slot crop window vs YuNet head-safe box.
+
+    Applies a 3.5% top / 2.0% bottom / 2.5% side physical cutter bleed buffer.
+    Can shift (drag), unzoom, or override to FIT if faces cannot physically fit in FILL.
+    Also sets `needs_review=True` on strong face-count disagreement or forced FIT override.
+    """
+    out = dict(placement)
+    out.setdefault("needs_review", False)
+
+    disagree = (
+        yunet_faces > 0
+        and gemini_faces > 0
+        and abs(yunet_faces - gemini_faces) >= 2
+        and max(yunet_faces, gemini_faces) >= 2
+    )
+    if disagree:
+        out["needs_review"] = True
+
+    if force_full_fit or yunet_union is None or out.get("mode") != "fill":
+        if disagree:
+            return out, f"review flagged (Gemini={gemini_faces} vs YuNet={yunet_faces} faces)"
+        return out, ""
+
+    rot = int(out.get("rotation") or 0) % 360
+    w, h = (orig_h, orig_w) if rot in (90, 270) else (orig_w, orig_h)
+    upright_frm_w = frame_h if layout_rotate else frame_w
+    upright_frm_h = frame_w if layout_rotate else frame_h
+
+    upright_fill_scale = max(upright_frm_w / max(1.0, float(w)), upright_frm_h / max(1.0, float(h)))
+    upright_fit_scale = min(upright_frm_w / max(1.0, float(w)), upright_frm_h / max(1.0, float(h)))
+    true_min_zoom = round(max(0.25, min(1.0, upright_fit_scale / max(1e-5, upright_fill_scale))), 2)
+
+    def _vis_win(z: float) -> tuple[float, float]:
+        z_eff = max(1.0, z)
+        sc_w = float(w) * upright_fill_scale * z_eff
+        sc_h = float(h) * upright_fill_scale * z_eff
+        return min(1.0, upright_frm_w / max(1.0, sc_w)), min(1.0, upright_frm_h / max(1.0, sc_h))
+
+    u_x0, u_y0, u_x1, u_y1 = _rotate_norm_box_cw(yunet_union, rot)
+
+    # Convert current DOM coordinates back to upright [0..1] anchor
+    dom_x = float(out.get("x") if out.get("x") is not None else 0.5)
+    dom_y = float(out.get("y") if out.get("y") is not None else 0.5)
+    if layout_rotate:
+        ux = dom_y
+        uy = 1.0 - dom_x
+    else:
+        ux = dom_x
+        uy = dom_y
+
+    zoom = float(out.get("zoom") or 1.0)
+    vx, vy = _vis_win(zoom)
+    win_x0 = ux * (1.0 - vx)
+    win_x1 = win_x0 + vx
+    win_y0 = uy * (1.0 - vy)
+    win_y1 = win_y0 + vy
+
+    # Physical cutter bleed margin (only when head isn't already touching raw image edge)
+    req_y0 = max(0.0, u_y0 - (0.035 * vy if u_y0 > 0.02 else 0.0))
+    req_y1 = min(1.0, u_y1 + (0.020 * vy if u_y1 < 0.98 else 0.0))
+    req_x0 = max(0.0, u_x0 - (0.025 * vx if u_x0 > 0.02 else 0.0))
+    req_x1 = min(1.0, u_x1 + (0.025 * vx if u_x1 < 0.98 else 0.0))
+
+    top_cut = max(0.0, win_y0 - req_y0)
+    bot_cut = max(0.0, req_y1 - win_y1)
+    left_cut = max(0.0, win_x0 - req_x0)
+    right_cut = max(0.0, req_x1 - win_x1)
+
+    if max(top_cut, bot_cut, left_cut, right_cut) <= 0.002:
+        if disagree:
+            return out, f"verified face-safe, review flagged (Gemini={gemini_faces} vs YuNet={yunet_faces})"
+        return out, ""
+
+    req_w = req_x1 - req_x0
+    req_h = req_y1 - req_y0
+    vx1, vy1 = _vis_win(1.0)
+
+    # Case 1: Draggable inside current visible window (shift only)
+    if req_w <= vx + 1e-4 and req_h <= vy + 1e-4:
+        new_wx0 = win_x0
+        new_wy0 = win_y0
+        if left_cut > 0.0:
+            new_wx0 = req_x0
+        elif right_cut > 0.0:
+            new_wx0 = req_x1 - vx
+        if top_cut > 0.0:
+            new_wy0 = req_y0
+        elif bot_cut > 0.0:
+            new_wy0 = req_y1 - vy
+
+        new_wx0 = max(0.0, min(max(0.0, 1.0 - vx), new_wx0))
+        new_wy0 = max(0.0, min(max(0.0, 1.0 - vy), new_wy0))
+        new_ux = (new_wx0 / (1.0 - vx)) if vx < 0.998 else 0.5
+        new_uy = (new_wy0 / (1.0 - vy)) if vy < 0.998 else 0.5
+        new_ux = max(0.0, min(1.0, new_ux))
+        new_uy = max(0.0, min(1.0, new_uy))
+
+        if layout_rotate:
+            out["x"] = round(1.0 - new_uy, 3)
+            out["y"] = round(new_ux, 3)
+        else:
+            out["x"] = round(new_ux, 3)
+            out["y"] = round(new_uy, 3)
+
+        cuts_desc = []
+        if top_cut > 0.002:
+            cuts_desc.append(f"top +{top_cut * 100:.1f}%")
+        if bot_cut > 0.002:
+            cuts_desc.append(f"bottom +{bot_cut * 100:.1f}%")
+        if left_cut > 0.002:
+            cuts_desc.append(f"left +{left_cut * 100:.1f}%")
+        if right_cut > 0.002:
+            cuts_desc.append(f"right +{right_cut * 100:.1f}%")
+        detail = ", ".join(cuts_desc)
+        out["reason"] = f"{out.get('reason', '')} + YuNet shift ({detail})"
+        return out, f"shifted ({detail}) to protect {yunet_faces} face(s)"
+
+    # Case 2: Over-zoomed (zoom > 1.0), reducing zoom back toward 1.0 fits all faces
+    raw_w = u_x1 - u_x0
+    raw_h = u_y1 - u_y0
+    if zoom > 1.01 and raw_w <= vx1 + 1e-4 and raw_h <= vy1 + 1e-4:
+        max_z_x = (vx1 / max(1e-4, req_w)) if req_w > 0.01 else zoom
+        max_z_y = (vy1 / max(1e-4, req_h)) if req_h > 0.01 else zoom
+        new_z = round(max(1.0, min(zoom, max_z_x, max_z_y)), 2)
+        nvx, nvy = _vis_win(new_z)
+        n_ux, _ = _solve_crop_axis(u_x0, u_x1, 0.5 * (u_x0 + u_x1), nvx, target_vis_pos=0.50)
+        n_uy, _ = _solve_crop_axis(u_y0, u_y1, 0.5 * (u_y0 + u_y1), nvy, target_vis_pos=0.38)
+        out["zoom"] = new_z
+        if layout_rotate:
+            out["x"] = round(1.0 - n_uy, 3)
+            out["y"] = round(n_ux, 3)
+        else:
+            out["x"] = round(n_ux, 3)
+            out["y"] = round(n_uy, 3)
+        out["reason"] = f"{out.get('reason', '')} + YuNet unzoom ({zoom}x->{new_z}x)"
+        return out, f"unzoomed {zoom}x -> {new_z}x to protect {yunet_faces} face(s)"
+
+    # Case 3: Physically impossible to fit all heads in FILL at 1.0x -> switch to FIT
+    if raw_w > vx1 + 1e-4 or raw_h > vy1 + 1e-4:
+        out["mode"] = "fit"
+        out["zoom"] = true_min_zoom
+        out["x"] = 0.5
+        out["y"] = 0.5
+        out["needs_review"] = True
+        out["reason"] = f"{out.get('reason', '')} + YuNet FIT override ({yunet_faces} face(s) exceed FILL)"
+        return out, f"switched FILL -> FIT (zoom {true_min_zoom}x) to prevent cutting {yunet_faces} face(s)"
+
+    # Bleed-only squeeze at zoom=1.0: solve tight raw head box safely in FILL
+    n_ux, _ = _solve_crop_axis(u_x0, u_x1, 0.5 * (u_x0 + u_x1), vx1, target_vis_pos=0.50)
+    n_uy, _ = _solve_crop_axis(u_y0, u_y1, 0.5 * (u_y0 + u_y1), vy1, target_vis_pos=0.36)
+    if layout_rotate:
+        out["x"] = round(1.0 - n_uy, 3)
+        out["y"] = round(n_ux, 3)
+    else:
+        out["x"] = round(n_ux, 3)
+        out["y"] = round(n_uy, 3)
+    out["reason"] = f"{out.get('reason', '')} + YuNet tight-safe shift"
+    return out, f"tight-safe shift for {yunet_faces} face(s)"
+
+
+def _resolve_u2netp_model_path() -> str | None:
+    """Locate local u2netp.onnx inside models/ or project root."""
+    global _U2NETP_MODEL_PATH, _U2NETP_INIT_TRIED
+    if _U2NETP_INIT_TRIED:
+        return _U2NETP_MODEL_PATH
+    with _U2NETP_LOCK:
+        if _U2NETP_INIT_TRIED:
+            return _U2NETP_MODEL_PATH
+        candidates = [
+            ROOT_DIR / "models" / "u2netp.onnx",
+            ROOT_DIR / "u2netp.onnx",
+        ]
+        models_dir = ROOT_DIR / "models"
+        if models_dir.is_dir():
+            for cand_p in sorted(models_dir.glob("u2netp*.onnx")):
+                if cand_p not in candidates:
+                    candidates.append(cand_p)
+        for cand in candidates:
+            if cand.is_file():
+                _U2NETP_MODEL_PATH = str(cand)
+                break
+        _U2NETP_INIT_TRIED = True
+    return _U2NETP_MODEL_PATH
+
+
+def _get_u2netp_session():
+    """Return a shared, thread-safe onnxruntime InferenceSession for u2netp.onnx (or None)."""
+    global _U2NETP_SESSION, _U2NETP_INPUT_NAME
+    if _U2NETP_SESSION is not None:
+        return _U2NETP_SESSION
+    model_path = _resolve_u2netp_model_path()
+    if not model_path:
+        return None
+    with _U2NETP_LOCK:
+        if _U2NETP_SESSION is not None:
+            return _U2NETP_SESSION
+        try:
+            import onnxruntime as ort
+
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 4) // 2))
+            opts.inter_op_num_threads = 1
+            sess = ort.InferenceSession(
+                model_path,
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            _U2NETP_INPUT_NAME = sess.get_inputs()[0].name
+            _U2NETP_SESSION = sess
+            return _U2NETP_SESSION
+        except Exception as exc:
+            log.warning("U2Net-p ONNX initialization skipped (%s): %s", model_path, exc)
+            return None
+
+
+def _detect_u2netp_subject_box(
+    bgr_img: Any,
+    clip_box: tuple[float, float, float, float] | None = None,
+) -> tuple[bool, tuple[float, float, float, float] | None]:
+    """Run U2Net-p salient object detection on an upright BGR image (non-human safety guard).
+
+    Returns (u2netp_available, subject_box_norm_or_None).
+    Ignores tiny noise (< 2% area) and full-frame landscapes/textures (> 88% area).
+    """
+    import cv2
+    import numpy as np
+
+    sess = _get_u2netp_session()
+    if sess is None:
+        return False, None
+    if bgr_img is None or getattr(bgr_img, "size", 0) == 0:
+        return True, None
+    orig_h, orig_w = bgr_img.shape[:2]
+    if orig_h < 20 or orig_w < 20:
+        return True, None
+
+    try:
+        rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
+        resized = cv2.resize(rgb, (320, 320), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        normed = (resized - mean) / std
+        inp = np.transpose(normed, (2, 0, 1))[None, :, :, :].astype(np.float32)
+
+        outputs = sess.run(None, {_U2NETP_INPUT_NAME: inp})
+        pred = np.squeeze(outputs[0]).astype(np.float32)
+        p_min, p_max = float(pred.min()), float(pred.max())
+        if p_max - p_min < 1e-5:
+            return True, None
+        mask_f = (pred - p_min) / (p_max - p_min)
+        mask = mask_f > 0.50
+
+        if clip_box is not None:
+            cx0, cy0, cx1, cy1 = clip_box
+            x0_i = max(0, min(319, int(round(cx0 * 320))))
+            y0_i = max(0, min(319, int(round(cy0 * 320))))
+            x1_i = max(x0_i + 1, min(320, int(round(cx1 * 320))))
+            y1_i = max(y0_i + 1, min(320, int(round(cy1 * 320))))
+            sub_mask = np.zeros_like(mask)
+            sub_mask[y0_i:y1_i, x0_i:x1_i] = mask[y0_i:y1_i, x0_i:x1_i]
+            mask = sub_mask
+            region_area = float((x1_i - x0_i) * (y1_i - y0_i))
+        else:
+            region_area = float(320 * 320)
+
+        fg_pixels = int(mask.sum())
+        area_frac = fg_pixels / max(1.0, region_area)
+        if area_frac < 0.02 or area_frac > 0.88:
+            return True, None
+
+        ys, xs = np.where(mask)
+        if len(xs) == 0 or len(ys) == 0:
+            return True, None
+
+        sx0 = max(0.0, float(xs.min()) / 320.0)
+        sy0 = max(0.0, float(ys.min()) / 320.0)
+        sx1 = min(1.0, float(xs.max() + 1) / 320.0)
+        sy1 = min(1.0, float(ys.max() + 1) / 320.0)
+        if (sx1 - sx0) < 0.05 or (sy1 - sy0) < 0.05:
+            return True, None
+        return True, (sx0, sy0, sx1, sy1)
+    except Exception as exc:
+        log.debug("U2Net-p inference error: %s", exc)
+        return True, None
+
+
+def _verify_and_adjust_subject_placement(
+    placement: dict[str, Any],
+    orig_w: int,
+    orig_h: int,
+    frame_w: float,
+    frame_h: float,
+    layout_rotate: bool,
+    subject_box: tuple[float, float, float, float] | None,
+) -> tuple[dict[str, Any], str]:
+    """Post-placement safety verifier for non-human subjects (pets, anime, bikes, objects).
+
+    Applies a 2.5% edge safety buffer. Shifts inside FILL, unzooms if over-zoomed,
+    or switches FILL -> FIT if the salient subject physically cannot fit in FILL.
+    """
+    out = dict(placement)
+    if subject_box is None or out.get("mode") != "fill":
+        return out, ""
+
+    rot = int(out.get("rotation") or 0) % 360
+    w, h = (orig_h, orig_w) if rot in (90, 270) else (orig_w, orig_h)
+    upright_frm_w = frame_h if layout_rotate else frame_w
+    upright_frm_h = frame_w if layout_rotate else frame_h
+
+    upright_fill_scale = max(upright_frm_w / max(1.0, float(w)), upright_frm_h / max(1.0, float(h)))
+    upright_fit_scale = min(upright_frm_w / max(1.0, float(w)), upright_frm_h / max(1.0, float(h)))
+    true_min_zoom = round(max(0.25, min(1.0, upright_fit_scale / max(1e-5, upright_fill_scale))), 2)
+
+    def _vis_win(z: float) -> tuple[float, float]:
+        z_eff = max(1.0, z)
+        sc_w = float(w) * upright_fill_scale * z_eff
+        sc_h = float(h) * upright_fill_scale * z_eff
+        return min(1.0, upright_frm_w / max(1.0, sc_w)), min(1.0, upright_frm_h / max(1.0, sc_h))
+
+    s_x0, s_y0, s_x1, s_y1 = _rotate_norm_box_cw(subject_box, rot)
+
+    dom_x = float(out.get("x") if out.get("x") is not None else 0.5)
+    dom_y = float(out.get("y") if out.get("y") is not None else 0.5)
+    if layout_rotate:
+        ux = dom_y
+        uy = 1.0 - dom_x
+    else:
+        ux = dom_x
+        uy = dom_y
+
+    zoom = float(out.get("zoom") or 1.0)
+    vx, vy = _vis_win(zoom)
+    win_x0 = ux * (1.0 - vx)
+    win_x1 = win_x0 + vx
+    win_y0 = uy * (1.0 - vy)
+    win_y1 = win_y0 + vy
+
+    # 2.5% edge safety buffer (only when subject isn't already touching raw image edge)
+    req_y0 = max(0.0, s_y0 - (0.025 * vy if s_y0 > 0.02 else 0.0))
+    req_y1 = min(1.0, s_y1 + (0.025 * vy if s_y1 < 0.98 else 0.0))
+    req_x0 = max(0.0, s_x0 - (0.025 * vx if s_x0 > 0.02 else 0.0))
+    req_x1 = min(1.0, s_x1 + (0.025 * vx if s_x1 < 0.98 else 0.0))
+
+    top_cut = max(0.0, win_y0 - req_y0)
+    bot_cut = max(0.0, req_y1 - win_y1)
+    left_cut = max(0.0, win_x0 - req_x0)
+    right_cut = max(0.0, req_x1 - win_x1)
+
+    if max(top_cut, bot_cut, left_cut, right_cut) <= 0.005:
+        return out, ""
+
+    req_w = req_x1 - req_x0
+    req_h = req_y1 - req_y0
+    vx1, vy1 = _vis_win(1.0)
+
+    # Case 1: Draggable inside current visible window
+    if req_w <= vx + 1e-4 and req_h <= vy + 1e-4:
+        new_wx0 = win_x0
+        new_wy0 = win_y0
+        if left_cut > 0.0:
+            new_wx0 = req_x0
+        elif right_cut > 0.0:
+            new_wx0 = req_x1 - vx
+        if top_cut > 0.0:
+            new_wy0 = req_y0
+        elif bot_cut > 0.0:
+            new_wy0 = req_y1 - vy
+
+        new_wx0 = max(0.0, min(max(0.0, 1.0 - vx), new_wx0))
+        new_wy0 = max(0.0, min(max(0.0, 1.0 - vy), new_wy0))
+        new_ux = (new_wx0 / (1.0 - vx)) if vx < 0.998 else 0.5
+        new_uy = (new_wy0 / (1.0 - vy)) if vy < 0.998 else 0.5
+        new_ux = max(0.0, min(1.0, new_ux))
+        new_uy = max(0.0, min(1.0, new_uy))
+
+        if layout_rotate:
+            out["x"] = round(1.0 - new_uy, 3)
+            out["y"] = round(new_ux, 3)
+        else:
+            out["x"] = round(new_ux, 3)
+            out["y"] = round(new_uy, 3)
+
+        cuts_desc = []
+        if top_cut > 0.005:
+            cuts_desc.append(f"top +{top_cut * 100:.1f}%")
+        if bot_cut > 0.005:
+            cuts_desc.append(f"bottom +{bot_cut * 100:.1f}%")
+        if left_cut > 0.005:
+            cuts_desc.append(f"left +{left_cut * 100:.1f}%")
+        if right_cut > 0.005:
+            cuts_desc.append(f"right +{right_cut * 100:.1f}%")
+        detail = ", ".join(cuts_desc)
+        out["reason"] = f"{out.get('reason', '')} + U2Net-p shift ({detail})"
+        return out, f"U2Net-p shifted ({detail}) to protect subject"
+
+    # Case 2: Over-zoomed (zoom > 1.0)
+    raw_w = s_x1 - s_x0
+    raw_h = s_y1 - s_y0
+    if zoom > 1.01 and raw_w <= vx1 + 1e-4 and raw_h <= vy1 + 1e-4:
+        max_z_x = (vx1 / max(1e-4, req_w)) if req_w > 0.01 else zoom
+        max_z_y = (vy1 / max(1e-4, req_h)) if req_h > 0.01 else zoom
+        new_z = round(max(1.0, min(zoom, max_z_x, max_z_y)), 2)
+        nvx, nvy = _vis_win(new_z)
+        n_ux, _ = _solve_crop_axis(s_x0, s_x1, 0.5 * (s_x0 + s_x1), nvx, target_vis_pos=0.50)
+        n_uy, _ = _solve_crop_axis(s_y0, s_y1, 0.5 * (s_y0 + s_y1), nvy, target_vis_pos=0.45)
+        out["zoom"] = new_z
+        if layout_rotate:
+            out["x"] = round(1.0 - n_uy, 3)
+            out["y"] = round(n_ux, 3)
+        else:
+            out["x"] = round(n_ux, 3)
+            out["y"] = round(n_uy, 3)
+        out["reason"] = f"{out.get('reason', '')} + U2Net-p unzoom ({zoom}x->{new_z}x)"
+        return out, f"U2Net-p unzoomed {zoom}x -> {new_z}x to protect subject"
+
+    # Case 3: Salient subject physically exceeds FILL at 1.0x -> switch to FIT
+    if raw_w > vx1 + 1e-4 or raw_h > vy1 + 1e-4:
+        out["mode"] = "fit"
+        out["zoom"] = true_min_zoom
+        out["x"] = 0.5
+        out["y"] = 0.5
+        out["reason"] = f"{out.get('reason', '')} + U2Net-p FIT override (subject exceeds FILL)"
+        return out, f"U2Net-p switched FILL -> FIT (zoom {true_min_zoom}x) to protect subject"
+
+    return out, ""
 
 
 def _get_face_cascade():
@@ -3132,6 +3853,7 @@ def _compute_framing_from_upright(
     source_tag: str = "OpenCV",
     force_fit: bool = False,
     content_box: tuple[float, float, float, float] | None = None,
+    box_already_padded: bool = False,
 ) -> dict[str, Any]:
     """Shared Polaroid framing solver producing exact (mode, rotation, zoom, dom_x, dom_y)."""
     import cv2
@@ -3216,7 +3938,13 @@ def _compute_framing_from_upright(
 
         # Preserve generous headroom above faces while avoiding excessive zooming
         # (zoom stays 1.0 by default so maximum scene/outfit content stays visible).
-        if box_is_face:
+        if box_already_padded:
+            head_top = max(0.0, fy0)
+            chin_bot = min(1.0, fy1)
+            left_pad = max(0.0, fx0)
+            right_pad = min(1.0, fx1)
+            target_y = 0.36 if fy0 < 0.45 else 0.48
+        elif box_is_face:
             head_top = max(0.0, fy0 - span_y * 0.28)
             chin_bot = min(1.0, fy1 + span_y * 0.16)
             left_pad = max(0.0, fx0 - span_x * 0.14)
@@ -3236,13 +3964,14 @@ def _compute_framing_from_upright(
         ax, ok_x = _solve_crop_axis(left_pad, right_pad, fcx, vx1, target_vis_pos=0.50)
         ay, ok_y = _solve_crop_axis(head_top, chin_bot, fcy, vy1, target_vis_pos=target_y)
 
-        # Tight box check without padding to tell whether FILL physically slices a face
+        # Tight box check without extra padding to tell whether FILL physically slices a face
+        tight_top = fy0 if box_already_padded else max(0.0, fy0 - span_y * 0.10)
         ax_t, ok_xt = _solve_crop_axis(fx0, fx1, 0.5 * (fx0 + fx1), vx1, target_vis_pos=0.50)
-        ay_t, ok_yt = _solve_crop_axis(max(0.0, fy0 - span_y * 0.10), fy1, 0.5 * (fy0 + fy1), vy1, target_vis_pos=target_y)
+        ay_t, ok_yt = _solve_crop_axis(tight_top, fy1, 0.5 * (tight_top + fy1), vy1, target_vis_pos=target_y)
 
         # Only use FIT when FILL would genuinely slice faces/group or extreme full-body framing demands it
         need_fit = (
-            (not ok_xt or not ok_yt) and (faces_count >= 2 or prefer_mode == "fit" or ar_ratio >= 1.50)
+            (not ok_xt or not ok_yt) and (faces_count >= 2 or prefer_mode == "fit" or ar_ratio >= 1.50 or box_already_padded)
         ) or (prefer_mode == "fit" and ar_ratio >= 1.32 and not (ok_x and ok_y))
 
         if need_fit:
@@ -3307,6 +4036,7 @@ def _compute_framing_from_upright(
         "y": dom_y,
         "faces": int(faces_count),
         "reason": reason,
+        "needs_review": False,
     }
 
 
@@ -3316,8 +4046,11 @@ def _analyze_single_preview_slot(
     layout_rotate: bool,
     habits: dict[str, dict[str, Any]],
     variant: str,
+    pre_bgr: Any = None,
+    pre_yunet: tuple[bool, list[dict[str, Any]]] | None = None,
+    pre_cbox: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
-    """OpenCV multi-cascade fallback framer for a single preview thumbnail."""
+    """Local YuNet ONNX (with Haar multi-cascade fallback) framer for a single preview thumbnail."""
     import cv2
     import numpy as np
 
@@ -3334,44 +4067,77 @@ def _analyze_single_preview_slot(
         "y": 0.5 if layout_rotate else 0.35,
         "faces": 0,
         "reason": "Default balanced center-upper framing",
+        "needs_review": False,
     }
 
-    try:
-        if not img_path.is_file():
+    work = pre_bgr
+    if work is None:
+        try:
+            if not img_path.is_file():
+                return default_out
+            raw = np.fromfile(str(img_path), dtype=np.uint8)
+            bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+            if bgr is None or bgr.size == 0:
+                return default_out
+            work = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE) if layout_rotate else bgr
+        except Exception:
             return default_out
-        raw = np.fromfile(str(img_path), dtype=np.uint8)
-        bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
-        if bgr is None or bgr.size == 0:
-            return default_out
-    except Exception:
-        return default_out
 
-    work = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE) if layout_rotate else bgr
     orig_h, orig_w = work.shape[:2]
     gray0 = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+    cbox = pre_cbox if pre_cbox is not None else _detect_solid_border_crop(work)
 
-    # Keep rotation=0 by default: imageplacer already handles EXIF + landscape alignment,
-    # whereas rotating sideways thumbnails blindly caused upside-down/clipped prints.
-    best_rot = 0
-    best_gray = gray0
+    # Prefer local YuNet ONNX (far higher accuracy on babies, profiles, groups, dim light)
+    if pre_yunet is not None:
+        yunet_ok, yunet_faces_list = pre_yunet
+    else:
+        yunet_ok, yunet_faces_list = _detect_yunet_head_boxes(work)
+
+    if yunet_ok:
+        y_cnt, y_union = _union_yunet_head_boxes(yunet_faces_list, clip_box=cbox)
+        res = _compute_framing_from_upright(
+            idx=idx,
+            orig_w=orig_w,
+            orig_h=orig_h,
+            frame_w=frame_w,
+            frame_h=frame_h,
+            layout_rotate=layout_rotate,
+            habits=habits,
+            variant=variant,
+            best_rot=0,
+            faces_count=y_cnt,
+            subject_box=y_union,
+            box_is_face=y_cnt > 0,
+            gray_fallback=gray0,
+            source_tag="YuNet-ONNX",
+            content_box=cbox,
+            box_already_padded=y_union is not None,
+        )
+        res, _ = _verify_and_adjust_placement(
+            placement=res,
+            orig_w=orig_w,
+            orig_h=orig_h,
+            frame_w=frame_w,
+            frame_h=frame_h,
+            layout_rotate=layout_rotate,
+            yunet_union=y_union,
+            yunet_faces=y_cnt,
+            gemini_faces=0,
+            force_full_fit=False,
+        )
+        return res
+
+    # Haar multi-cascade fallback ONLY when YuNet ONNX file is unavailable
     faces = _detect_faces_multicascade(gray0, allow_strict=False)
-
     subject_box: tuple[float, float, float, float] | None = None
     if faces:
-        gh, gw = best_gray.shape[:2]
+        gh, gw = gray0.shape[:2]
         fx0 = min(x for (x, y, fw, fh) in faces) / float(gw)
         fy0 = min(y for (x, y, fw, fh) in faces) / float(gh)
         fx1 = max(x + fw for (x, y, fw, fh) in faces) / float(gw)
         fy1 = max(y + fh for (x, y, fw, fh) in faces) / float(gh)
-        # Note: fx0..fy1 are already in `best_rot` orientation, so rotate_norm_box_cw receives rot=0
-        # unless we pass pre-rot coords. Easier: pass pre-rot dims if best_rot=0, or handle below.
-        if best_rot == 0:
-            subject_box = (fx0, fy0, fx1, fy1)
-        else:
-            # Map back from best_rot -> upright work so shared solver can rotate cleanly once
-            subject_box = _rotate_norm_box_cw((fx0, fy0, fx1, fy1), (360 - best_rot) % 360)
+        subject_box = (fx0, fy0, fx1, fy1)
 
-    cbox = _detect_solid_border_crop(work)
     return _compute_framing_from_upright(
         idx=idx,
         orig_w=orig_w,
@@ -3381,12 +4147,12 @@ def _analyze_single_preview_slot(
         layout_rotate=layout_rotate,
         habits=habits,
         variant=variant,
-        best_rot=best_rot,
+        best_rot=0,
         faces_count=len(faces),
         subject_box=subject_box,
         box_is_face=bool(faces),
-        gray_fallback=best_gray,
-        source_tag="OpenCV",
+        gray_fallback=gray0,
+        source_tag="OpenCV-Haar",
         content_box=cbox,
     )
 
@@ -3396,11 +4162,17 @@ def _call_gemini_polaroid_vision(
     model: str,
     slot_images: list[tuple[int, bytes]],
     variant: str,
-) -> tuple[dict[int, dict[str, Any]], str, str]:
-    """Send all upright board slot thumbnails in one Gemini Vision call and record token usage.
-    Returns (slots_by_idx, model_used, llm_error_detail)."""
+) -> tuple[dict[int, dict[str, Any]], str, str, list[str]]:
+    """Send all upright board slot thumbnails in one Gemini Vision call with automatic retry-on-error.
+
+    Whenever a call fails with 429/500/502/503/504, timeout, network error, or invalid/empty output,
+    fires one immediate retry trigger on that model before failing over to backup models so every
+    Polaroid sheet is reliably analyzed by AI even during traffic spikes.
+    Returns (slots_by_idx, model_used, llm_error_detail, exec_logs).
+    """
+    api_logs: list[str] = []
     if not slot_images or not api_key:
-        return {}, "", ""
+        return {}, "", "", api_logs
 
     prompt = (
         f"You are an expert Polaroid photo editor framing {len(slot_images)} photos for {variant.upper()} prints.\n"
@@ -3445,51 +4217,97 @@ def _call_gemini_polaroid_vision(
     }).encode("utf-8")
 
     errors_seen: list[str] = []
-    for i, m_name in enumerate(models_to_try):
+    max_attempts_per_model = 2  # Initial trigger + 1 automatic retry trigger on transient error
+
+    for m_idx, m_name in enumerate(models_to_try):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={api_key}"
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=28) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
-            record_gemini_usage(raw.get("usageMetadata"), source="polaroid_ai_place", model=m_name, api_key=api_key)
-            txt_parts = ((raw.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-            raw_txt = "".join(str(p.get("text") or "") for p in txt_parts).strip()
-            raw_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_txt, flags=re.I | re.S).strip()
-            m_obj = re.search(r"\{.*\}", raw_txt, flags=re.S)
-            parsed = json.loads(m_obj.group(0) if m_obj else raw_txt)
-            by_idx: dict[int, dict[str, Any]] = {}
-            for s in (parsed.get("slots") or []):
-                if isinstance(s, dict) and "i" in s:
-                    try:
-                        by_idx[int(s["i"])] = s
-                    except (TypeError, ValueError):
-                        pass
-            failover_note = f"Failover after {'; '.join(errors_seen)}" if errors_seen else ""
-            return by_idx, m_name, failover_note
-        except urllib.error.HTTPError as he:
-            reason_txt = ""
+        for attempt in range(1, max_attempts_per_model + 1):
+            t_req = time.perf_counter()
+            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
             try:
-                ebody = he.read().decode("utf-8", errors="replace")
-                ej = json.loads(ebody)
-                reason_txt = str(((ej.get("error") or {}).get("message") or ""))[:140]
-            except Exception:
-                reason_txt = str(getattr(he, "reason", "") or "")
-            err_entry = f"{m_name}: HTTP {he.code}" + (f" ({reason_txt})" if reason_txt else "")
-            errors_seen.append(err_entry)
-            log.warning("Gemini Polaroid Vision (%s) HTTP %s: %s", m_name, he.code, reason_txt)
-            if he.code in (404, 429, 500, 503) and i + 1 < len(models_to_try):
-                time.sleep(0.35)
-                continue
-            return {}, "", " | ".join(errors_seen)
-        except Exception as exc:
-            err_entry = f"{m_name}: {str(exc)[:140]}"
-            errors_seen.append(err_entry)
-            log.warning("Gemini Polaroid Vision (%s) failed: %s", m_name, exc)
-            if i + 1 < len(models_to_try):
-                time.sleep(0.35)
-                continue
-            return {}, "", " | ".join(errors_seen)
-    return {}, "", " | ".join(errors_seen)
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+                req_ms = round((time.perf_counter() - t_req) * 1000, 1)
+                usage = record_gemini_usage(raw.get("usageMetadata"), source="polaroid_ai_place", model=m_name, api_key=api_key)
+                txt_parts = ((raw.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                raw_txt = "".join(str(p.get("text") or "") for p in txt_parts).strip()
+                raw_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_txt, flags=re.I | re.S).strip()
+                m_obj = re.search(r"\{.*\}", raw_txt, flags=re.S)
+                parsed = json.loads(m_obj.group(0) if m_obj else raw_txt)
+                by_idx: dict[int, dict[str, Any]] = {}
+                for s in (parsed.get("slots") or []):
+                    if isinstance(s, dict) and "i" in s:
+                        try:
+                            by_idx[int(s["i"])] = s
+                        except (TypeError, ValueError):
+                            pass
+                if not by_idx:
+                    raise ValueError("Gemini returned empty slots array")
+                tag = "retry succeeded" if attempt > 1 else "OK"
+                api_logs.append(
+                    f"`{m_name}` attempt #{attempt}: **{tag}** — {len(by_idx)}/{len(slot_images)} slot(s) "
+                    f"in `{req_ms}ms` ({usage.get('total_tokens', 0)} tok)"
+                )
+                failover_note = f"Recovered after {'; '.join(errors_seen)}" if errors_seen else ""
+                return by_idx, m_name, failover_note, api_logs
+            except urllib.error.HTTPError as he:
+                req_ms = round((time.perf_counter() - t_req) * 1000, 1)
+                reason_txt = ""
+                try:
+                    ebody = he.read().decode("utf-8", errors="replace")
+                    ej = json.loads(ebody)
+                    reason_txt = str(((ej.get("error") or {}).get("message") or ""))[:140]
+                except Exception:
+                    reason_txt = str(getattr(he, "reason", "") or "")
+                err_entry = f"{m_name}#a{attempt}: HTTP {he.code}" + (f" ({reason_txt})" if reason_txt else "")
+                errors_seen.append(err_entry)
+                log.warning("Gemini Polaroid Vision (%s attempt %s) HTTP %s: %s", m_name, attempt, he.code, reason_txt)
+
+                # Non-retryable auth / bad request -> abort immediately
+                if he.code in (400, 401, 403):
+                    api_logs.append(f"`{m_name}` attempt #{attempt}: **HTTP {he.code}** (`{req_ms}ms`) — non-retryable")
+                    return {}, "", " | ".join(errors_seen), api_logs
+                # Model not found -> skip retry on same model, failover to next model
+                if he.code == 404:
+                    api_logs.append(f"`{m_name}` attempt #{attempt}: **HTTP 404** (`{req_ms}ms`) — switching model")
+                    break
+                # Transient error (429 / 500 / 502 / 503 / 504 / etc.) -> fire retry trigger!
+                if attempt < max_attempts_per_model:
+                    wait_s = 1.4 if he.code == 429 else 0.85
+                    api_logs.append(
+                        f"`{m_name}` attempt #{attempt}: **HTTP {he.code}** (`{req_ms}ms`) — firing retry trigger after {wait_s}s"
+                    )
+                    time.sleep(wait_s)
+                    continue
+                if m_idx + 1 < len(models_to_try):
+                    api_logs.append(
+                        f"`{m_name}` attempt #{attempt}: **HTTP {he.code}** (`{req_ms}ms`) — failing over to next model"
+                    )
+                    time.sleep(0.4)
+                    break
+                api_logs.append(f"`{m_name}` attempt #{attempt}: **HTTP {he.code}** (`{req_ms}ms`) — exhausted")
+                return {}, "", " | ".join(errors_seen), api_logs
+            except Exception as exc:
+                req_ms = round((time.perf_counter() - t_req) * 1000, 1)
+                err_msg = str(exc)[:140]
+                err_entry = f"{m_name}#a{attempt}: {err_msg}"
+                errors_seen.append(err_entry)
+                log.warning("Gemini Polaroid Vision (%s attempt %s) failed: %s", m_name, attempt, exc)
+                if attempt < max_attempts_per_model:
+                    api_logs.append(
+                        f"`{m_name}` attempt #{attempt}: **Error** (`{err_msg}`, `{req_ms}ms`) — firing retry trigger after 0.85s"
+                    )
+                    time.sleep(0.85)
+                    continue
+                if m_idx + 1 < len(models_to_try):
+                    api_logs.append(
+                        f"`{m_name}` attempt #{attempt}: **Error** (`{err_msg}`, `{req_ms}ms`) — failing over to next model"
+                    )
+                    time.sleep(0.4)
+                    break
+                api_logs.append(f"`{m_name}` attempt #{attempt}: **Error** (`{err_msg}`, `{req_ms}ms`) — exhausted")
+                return {}, "", " | ".join(errors_seen), api_logs
+    return {}, "", " | ".join(errors_seen), api_logs
 
 def _load_habit_lookup() -> dict[str, dict[str, Any]]:
     data = tool_get_learned_habits()
@@ -3956,7 +4774,7 @@ def route_track_move():
 
 @copilot_bp.route("/polaroid-analyze", methods=["POST"])
 def route_polaroid_analyze():
-    """Analyze current Polaroid preview board thumbnails via Gemini Vision (with OpenCV multi-cascade fallback)."""
+    """Analyze Polaroid preview board thumbnails via Parallel YuNet ONNX + Gemini Vision hybrid pipeline."""
     import cv2
     import numpy as np
     import polaroid_tool
@@ -3988,47 +4806,113 @@ def route_polaroid_analyze():
     tmp_path = Path(tmp_dir)
     t0 = time.perf_counter()
     results: list[dict[str, Any]] = [{} for _ in cells]
+    exec_logs: list[str] = []
 
     cfg = get_config()
     api_key = (cfg.get("gemini_api_key") or "").strip()
     model = _normalize_gemini_model(cfg.get("gemini_model") or "gemini-3.5-flash-lite")
 
+    max_workers = min(max(4, os.cpu_count() or 8), 16, max(1, len(cells)))
+
+    # ── Phase 1: Parallel Decode + Border Detect + Local YuNet ONNX + JPEG Encode ──
+    t_prep = time.perf_counter()
+    slot_bgr: dict[int, Any] = {}
+    slot_dims: dict[int, tuple[int, int]] = {}
+    slot_cbxs: dict[int, tuple[float, float, float, float] | None] = {}
+    slot_yunet: dict[int, tuple[bool, list[dict[str, Any]]]] = {}
+    slot_rot180: dict[int, bool] = {}
+    encoded_map: dict[int, bytes] = {}
+    prep_lock = threading.Lock()
+
+    def _prep_slot(pos: int, c: dict[str, Any]) -> None:
+        idx = int(c.get("index", pos))
+        tname = Path(str(c.get("thumb_name") or "")).name
+        p = tmp_path / tname
+        if not p.is_file():
+            return
+        try:
+            raw_bytes = np.fromfile(str(p), dtype=np.uint8)
+            bgr = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+            if bgr is None or bgr.size == 0:
+                return
+            work = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE) if layout_rotate else bgr
+            y_ok, y_faces, work, was_flipped_180 = _detect_yunet_with_180_fix(work)
+            oh, ow = work.shape[:2]
+            cbox = _detect_solid_border_crop(work)
+            jpg_bytes: bytes | None = None
+            if api_key:
+                ok_enc, buf = cv2.imencode(".jpg", work, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+                if ok_enc:
+                    jpg_bytes = buf.tobytes()
+            with prep_lock:
+                slot_bgr[idx] = work
+                slot_dims[idx] = (ow, oh)
+                slot_cbxs[idx] = cbox
+                slot_yunet[idx] = (y_ok, y_faces)
+                slot_rot180[idx] = was_flipped_180
+                if jpg_bytes is not None:
+                    encoded_map[idx] = jpg_bytes
+        except Exception as exc:
+            log.debug("Prep slot %s failed: %s", idx, exc)
+
+    if cells:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_prep_slot, pos, c) for pos, c in enumerate(cells)]
+            for f in futs:
+                f.result()
+
+    # Keep deterministic slot ordering for Gemini Vision batch
+    encoded_batch: list[tuple[int, bytes]] = [
+        (int(c.get("index", pos)), encoded_map[int(c.get("index", pos))])
+        for pos, c in enumerate(cells)
+        if int(c.get("index", pos)) in encoded_map
+    ]
+    prep_ms = round((time.perf_counter() - t_prep) * 1000, 1)
+    yunet_loaded = any(v[0] for v in slot_yunet.values()) if slot_yunet else bool(_resolve_yunet_model_path())
+    yunet_raw_faces = sum(len(v[1]) for v in slot_yunet.values())
+    solid_borders_cnt = sum(1 for v in slot_cbxs.values() if v is not None)
+    flipped_180_slots = sorted(idx + 1 for idx, fl in slot_rot180.items() if fl)
+    flip_note = f" | Auto-flipped 180°: **{len(flipped_180_slots)}**" if flipped_180_slots else ""
+    exec_logs.append(
+        f"**[1/3 Parallel Prep + YuNet]** Decoded **{len(slot_dims)}** slot(s) on **{max_workers}** threads in `{prep_ms}ms` "
+        f"| YuNet ONNX: **{'ACTIVE' if yunet_loaded else 'MISSING (Haar fallback)'}** "
+        f"| Local faces: **{yunet_raw_faces}** | Solid borders: **{solid_borders_cnt}**{flip_note}"
+    )
+
+    # ── Phase 2: Gemini Vision API (with Automatic Retry-on-Error Trigger) ──
     gemini_slots: dict[int, dict[str, Any]] = {}
     ai_model_used = ""
     llm_error = ""
-    encoded_batch: list[tuple[int, bytes]] = []
-    slot_dims: dict[int, tuple[int, int]] = {}
-    slot_cbxs: dict[int, tuple[float, float, float, float] | None] = {}
-    if api_key and cells:
-        for pos, c in enumerate(cells):
-            idx = int(c.get("index", pos))
-            tname = Path(str(c.get("thumb_name") or "")).name
-            p = tmp_path / tname
-            if not p.is_file():
-                continue
-            try:
-                raw_bytes = np.fromfile(str(p), dtype=np.uint8)
-                bgr = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
-                if bgr is None or bgr.size == 0:
-                    continue
-                work = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE) if layout_rotate else bgr
-                oh, ow = work.shape[:2]
-                slot_dims[idx] = (ow, oh)
-                slot_cbxs[idx] = _detect_solid_border_crop(work)
-                ok_enc, buf = cv2.imencode(".jpg", work, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
-                if ok_enc:
-                    encoded_batch.append((idx, buf.tobytes()))
-            except Exception:
-                continue
-        if encoded_batch:
-            gemini_slots, ai_model_used, llm_error = _call_gemini_polaroid_vision(api_key, model, encoded_batch, variant)
+    if api_key and encoded_batch:
+        t_api = time.perf_counter()
+        gemini_slots, ai_model_used, llm_error, api_logs = _call_gemini_polaroid_vision(
+            api_key, model, encoded_batch, variant
+        )
+        api_ms = round((time.perf_counter() - t_api) * 1000, 1)
+        if api_logs:
+            exec_logs.append(f"**[2/3 Gemini Vision API]** Total `{api_ms}ms`: " + " -> ".join(api_logs))
+        else:
+            exec_logs.append(f"**[2/3 Gemini Vision API]** Completed in `{api_ms}ms`.")
+    elif not api_key:
+        exec_logs.append("**[2/3 Gemini Vision API]** Skipped — no Gemini API key configured.")
 
+    # ── Phase 3: Parallel Hybrid Fusion + Framing Solver + YuNet Geometric Verifier ──
+    t_solve = time.perf_counter()
     ai_placed_indices: set[int] = set()
-    ai_placed_lock = threading.Lock()
+    fused_count = 0
+    yunet_adjustments: list[str] = []
+    u2netp_adjustments: list[str] = []
+    u2netp_checked_count = 0
+    u2netp_available = _get_u2netp_session() is not None
+    review_slots: list[int] = []
+    solve_lock = threading.Lock()
 
     def _job(pos: int, c: dict[str, Any]) -> None:
+        nonlocal fused_count, u2netp_checked_count
         idx = int(c.get("index", pos))
         g = gemini_slots.get(idx)
+        y_ok, y_faces_list = slot_yunet.get(idx, (False, []))
+
         if g and idx in slot_dims:
             try:
                 ow, oh = slot_dims[idx]
@@ -4054,9 +4938,24 @@ def route_polaroid_analyze():
                 cbox_final = None if is_collage else (pbox or slot_cbxs.get(idx))
                 if pbox is not None and not is_collage:
                     is_text_design = False
-                force_full_fit = (is_collage or is_text_design) and (cbox_final is None)
-                want_fit = force_full_fit or ((not cbox_final) and (bool(g.get("keep_full")) or str(g.get("mode") or "").lower() == "fit"))
-                results[pos] = _compute_framing_from_upright(
+                ai_wants_fit = (cbox_final is None) and (bool(g.get("keep_full")) or str(g.get("mode") or "").lower() == "fit")
+                force_full_fit = ((is_collage or is_text_design) and (cbox_final is None)) or ai_wants_fit
+                want_fit = force_full_fit
+
+                # Hybrid Pre-Solve Fusion: only run YuNet when Gemini chose FILL (never override Gemini FIT)
+                y_cnt, y_union = (0, None)
+                if y_ok and not force_full_fit:
+                    y_cnt, y_union = _union_yunet_head_boxes(y_faces_list, clip_box=cbox_final)
+
+                fused_box, eff_faces, box_is_face, already_padded = _fuse_gemini_and_yunet_boxes(
+                    gemini_box=sbox,
+                    gemini_faces=faces_n,
+                    yunet_union=y_union,
+                    yunet_faces=y_cnt,
+                )
+                src_tag = f"Gemini+YuNet ({ai_model_used})" if (y_union is not None) else f"Gemini ({ai_model_used})"
+
+                placed = _compute_framing_from_upright(
                     idx=idx,
                     orig_w=ow,
                     orig_h=oh,
@@ -4066,24 +4965,99 @@ def route_polaroid_analyze():
                     habits=habits,
                     variant=variant,
                     best_rot=rot_val,
-                    faces_count=faces_n,
-                    subject_box=sbox,
-                    box_is_face=faces_n > 0,
+                    faces_count=eff_faces,
+                    subject_box=fused_box,
+                    box_is_face=box_is_face,
                     prefer_mode="fit" if want_fit else "fill",
-                    source_tag=f"Gemini ({ai_model_used})",
+                    source_tag=src_tag,
                     force_fit=force_full_fit,
                     content_box=cbox_final,
+                    box_already_padded=already_padded,
                 )
-                with ai_placed_lock:
+
+                # Post-Solve Geometric Verification & 3.5% Cutter Bleed Correction
+                placed, adj_note = _verify_and_adjust_placement(
+                    placement=placed,
+                    orig_w=ow,
+                    orig_h=oh,
+                    frame_w=fw,
+                    frame_h=fh,
+                    layout_rotate=layout_rotate,
+                    yunet_union=y_union,
+                    yunet_faces=y_cnt,
+                    gemini_faces=faces_n,
+                    force_full_fit=force_full_fit,
+                )
+
+                # Selective U2Net-p non-human safety verifier:
+                # Triggers ONLY when YuNet found 0 human faces AND Gemini chose FILL
+                u2_note = ""
+                u2_checked = False
+                if (
+                    u2netp_available
+                    and not force_full_fit
+                    and y_cnt == 0
+                    and placed.get("mode") == "fill"
+                    and idx in slot_bgr
+                ):
+                    u2_checked = True
+                    _, u2_box = _detect_u2netp_subject_box(slot_bgr[idx], clip_box=cbox_final)
+                    if u2_box is not None:
+                        placed, u2_note = _verify_and_adjust_subject_placement(
+                            placement=placed,
+                            orig_w=ow,
+                            orig_h=oh,
+                            frame_w=fw,
+                            frame_h=fh,
+                            layout_rotate=layout_rotate,
+                            subject_box=u2_box,
+                        )
+
+                if slot_rot180.get(idx):
+                    placed["rotation"] = (int(placed.get("rotation") or 0) + 180) % 360
+                    placed["reason"] = f"{placed.get('reason', '')} + YuNet 180° upside-down fix"
+                    flip_msg = "auto-flipped 180° (upside-down face fixed)"
+                    adj_note = f"{flip_msg}; {adj_note}" if adj_note else flip_msg
+
+                results[pos] = placed
+                with solve_lock:
                     ai_placed_indices.add(idx)
+                    if y_union is not None:
+                        fused_count += 1
+                    if u2_checked:
+                        u2netp_checked_count += 1
+                    if adj_note:
+                        yunet_adjustments.append(f"Slot #{idx + 1}: {adj_note}")
+                    if u2_note:
+                        u2netp_adjustments.append(f"Slot #{idx + 1}: {u2_note}")
+                    if placed.get("needs_review"):
+                        review_slots.append(idx + 1)
                 return
             except Exception as exc:
-                log.warning("Gemini slot %s parse fallback to OpenCV: %s", pos, exc)
+                log.warning("Gemini slot %s parse fallback to local YuNet/OpenCV: %s", pos, exc)
 
         tname = Path(str(c.get("thumb_name") or "")).name
         p = tmp_path / tname
         try:
-            results[pos] = _analyze_single_preview_slot(p, c, layout_rotate, habits, variant)
+            res_fb = _analyze_single_preview_slot(
+                p,
+                c,
+                layout_rotate,
+                habits,
+                variant,
+                pre_bgr=slot_bgr.get(idx),
+                pre_yunet=slot_yunet.get(idx),
+                pre_cbox=slot_cbxs.get(idx),
+            )
+            if slot_rot180.get(idx):
+                res_fb["rotation"] = (int(res_fb.get("rotation") or 0) + 180) % 360
+                res_fb["reason"] = f"{res_fb.get('reason', '')} + YuNet 180° upside-down fix"
+                with solve_lock:
+                    yunet_adjustments.append(f"Slot #{idx + 1}: auto-flipped 180° (upside-down face fixed)")
+            results[pos] = res_fb
+            if res_fb.get("needs_review"):
+                with solve_lock:
+                    review_slots.append(idx + 1)
         except Exception as exc:
             log.warning("Polaroid analyze slot %s failed: %s", pos, exc)
             results[pos] = {
@@ -4095,15 +5069,42 @@ def route_polaroid_analyze():
                 "y": 0.5 if layout_rotate else 0.35,
                 "faces": 0,
                 "reason": "Fallback balanced framing",
+                "needs_review": False,
             }
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(cells)))) as pool:
-        futures = [pool.submit(_job, i, c) for i, c in enumerate(cells)]
-        for f in futures:
-            f.result()
+    if cells:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_job, i, c) for i, c in enumerate(cells)]
+            for f in futures:
+                f.result()
+
+    solve_ms = round((time.perf_counter() - t_solve) * 1000, 1)
+    review_slots.sort()
+    yunet_adjustments.sort()
+    u2netp_adjustments.sort()
+    u2_log_part = (
+        f" | U2Net-p non-human checked: **{u2netp_checked_count}** (adjusted: **{len(u2netp_adjustments)}**)"
+        if u2netp_available
+        else ""
+    )
+    exec_logs.append(
+        f"**[3/3 Hybrid Fusion & Verification]** Solved **{len(results)}** slot(s) in `{solve_ms}ms` "
+        f"| Fused Gemini+YuNet: **{fused_count}** | YuNet adjustments: **{len(yunet_adjustments)}**"
+        f"{u2_log_part} | Review flagged: **{len(review_slots)}**"
+    )
+    if yunet_adjustments:
+        shown_adj = yunet_adjustments[:8]
+        more_adj = f" (+{len(yunet_adjustments) - 8} more)" if len(yunet_adjustments) > 8 else ""
+        exec_logs.append("  - **YuNet Guard Actions**: " + "; ".join(shown_adj) + more_adj)
+    if u2netp_adjustments:
+        shown_u2 = u2netp_adjustments[:8]
+        more_u2 = f" (+{len(u2netp_adjustments) - 8} more)" if len(u2netp_adjustments) > 8 else ""
+        exec_logs.append("  - **U2Net-p Guard Actions**: " + "; ".join(shown_u2) + more_u2)
+    if review_slots:
+        exec_logs.append("  - **Needs Quick Glance**: " + ", ".join(f"Slot #{n}" for n in review_slots))
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-    ai_engine = f"gemini:{ai_model_used}" if ai_model_used else "opencv"
+    ai_engine = f"gemini+yunet:{ai_model_used}" if (ai_model_used and yunet_loaded) else (f"gemini:{ai_model_used}" if ai_model_used else ("yunet" if yunet_loaded else "opencv"))
     board_label = str(pv_entry.get("label") or pv_entry.get("order_name") or layout_name or "Polaroid Board")
     total_img_slots = len(encoded_batch) if encoded_batch else len(results)
     ai_slots_count = len(ai_placed_indices)
@@ -4117,16 +5118,21 @@ def route_polaroid_analyze():
     extra_bits = [f"{faces_total} face(s)", f"{fits_total} fit"]
     if border_crops:
         extra_bits.append(f"{border_crops} border-cropped")
+    if review_slots:
+        extra_bits.append(f"{len(review_slots)} review")
     extra_summary = ", ".join(extra_bits)
+    logs_block = "\n".join(f"- {ln}" for ln in exec_logs)
 
     if not ai_model_used:
         fallback_used = True
         fallback_type = "full_opencv"
+        fb_name = "Local YuNet ONNX" if yunet_loaded else "OpenCV Haar Fallback"
         reason_line = f"- **Reason**: `{llm_error}`" if llm_error else "- **Reason**: No Gemini API key configured."
         chat_message = (
-            f"⚠ **Fallback to OpenCV** on `{board_label}` ({variant.upper()}) — **0/{total_img_slots}** slots placed by AI.\n"
+            f"⚠ **Fallback to {fb_name}** on `{board_label}` ({variant.upper()}) — **0/{total_img_slots}** slots placed by Gemini.\n"
             f"{reason_line}\n"
-            f"- **OpenCV Fallback** framed all **{len(results)}** slot(s): {extra_summary} (`{elapsed_ms}ms`)."
+            f"- **Summary**: {extra_summary} (`{elapsed_ms}ms`).\n"
+            f"**Execution Log:**\n{logs_block}"
         )
         hist_engine = "polaroid-ai-fallback"
     elif all_ai_processed:
@@ -4134,17 +5140,19 @@ def route_polaroid_analyze():
         fallback_type = "model_failover" if model_failover_used else "none"
         if model_failover_used:
             status_line = (
-                f"✅ **AI Placed ALL slots** ({ai_slots_count}/{total_img_slots}) via fallback model `{ai_model_used}` "
-                f"(model failover occurred; no OpenCV fallback).\n> *{llm_error}*"
+                f"✅ **AI Placed ALL slots** ({ai_slots_count}/{total_img_slots}) via `{ai_model_used}` "
+                f"(auto-recovered after retry/failover; no local fallback).\n> *{llm_error}*"
             )
         else:
             status_line = (
-                f"✅ **AI Placed ALL slots** ({ai_slots_count}/{total_img_slots}) via `{ai_model_used}` — no fallback needed."
+                f"✅ **AI Placed ALL slots** ({ai_slots_count}/{total_img_slots}) via `{ai_model_used}` "
+                f"{'+ YuNet ONNX Guard' if yunet_loaded else ''} — no fallback needed."
             )
         chat_message = (
             f"✨ **Polaroid AI Place** — `{board_label}` ({variant.upper()})\n"
             f"{status_line}\n"
-            f"- **Summary**: {extra_summary} (`{elapsed_ms}ms`)."
+            f"- **Summary**: {extra_summary} (`{elapsed_ms}ms`).\n"
+            f"**Execution Log:**\n{logs_block}"
         )
         hist_engine = ai_engine
     else:
@@ -4153,10 +5161,11 @@ def route_polaroid_analyze():
         missed_str = ", ".join(f"#{n}" for n in missed_final)
         note_line = f"\n> *{llm_error}*" if llm_error else ""
         chat_message = (
-            f"⚠ **Partial AI + OpenCV Fallback** on `{board_label}` ({variant.upper()})\n"
+            f"⚠ **Partial AI + Local Fallback** on `{board_label}` ({variant.upper()})\n"
             f"- **AI Placed**: **{ai_slots_count}/{total_img_slots}** slot(s) via `{ai_model_used}`.\n"
-            f"- **OpenCV Fallback**: slot(s) {missed_str} used OpenCV fallback.\n"
-            f"- **Summary**: {extra_summary} (`{elapsed_ms}ms`).{note_line}"
+            f"- **Local Fallback**: slot(s) {missed_str} framed by {'YuNet ONNX' if yunet_loaded else 'OpenCV'}.\n"
+            f"- **Summary**: {extra_summary} (`{elapsed_ms}ms`).{note_line}\n"
+            f"**Execution Log:**\n{logs_block}"
         )
         hist_engine = "polaroid-ai-partial"
 
@@ -4177,6 +5186,7 @@ def route_polaroid_analyze():
         "ok": True,
         "layout_rotate": layout_rotate,
         "ai_engine": ai_engine,
+        "yunet_loaded": yunet_loaded,
         "board_label": board_label,
         "all_ai_processed": all_ai_processed,
         "fallback_used": fallback_used,
@@ -4187,6 +5197,12 @@ def route_polaroid_analyze():
         "llm_error": llm_error if not ai_model_used else "",
         "llm_warning": llm_error if ai_model_used else "",
         "chat_message": chat_message,
+        "execution_logs": exec_logs,
+        "yunet_adjustments": yunet_adjustments,
+        "flipped_180_slots": flipped_180_slots,
+        "u2netp_loaded": u2netp_available,
+        "u2netp_adjustments": u2netp_adjustments,
+        "review_slots": review_slots,
         "elapsed_ms": elapsed_ms,
         "placements": results,
         "token_usage": get_token_usage_summary(),
