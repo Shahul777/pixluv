@@ -2682,8 +2682,8 @@ def _allow_multiple_downloads(data_dir: Path) -> None:
 
 
 class WhatsAppBrowser:
-    """Headed Chromium (or Chrome / Edge) with a persistent profile so the
-    WhatsApp Web login is kept.  Bound to a single slot thread."""
+    """Headed Microsoft Edge (with Chromium / Chrome fallback) using a persistent
+    profile so the WhatsApp Web login is kept.  Bound to a single slot thread."""
 
     def __init__(self, data_dir: Path = BROWSER_DATA_DIR, slot: int = 1):
         self.data_dir = Path(data_dir)
@@ -2735,6 +2735,7 @@ class WhatsAppBrowser:
         with _browser_launch_lock:
             self.pw = sync_playwright().start()
             last_exc = None
+            launched_channel = ""
             for channel in ("chromium", "chrome", "msedge"):
                 try:
                     self.context = self.pw.chromium.launch_persistent_context(
@@ -2746,6 +2747,7 @@ class WhatsAppBrowser:
                         ignore_default_args=["--enable-automation"],
                         channel=channel,
                     )
+                    launched_channel = channel
                     break
                 except Exception as exc:
                     last_exc = exc
@@ -2756,7 +2758,7 @@ class WhatsAppBrowser:
                 raise last_exc
             self.context.add_init_script(script=WPP_CONFIG_JS)
 
-        log.info("[B%d] Browser launched (profile %s)", self.slot, self.data_dir)
+        log.info("[B%d] Browser launched (%s, profile %s)", self.slot, launched_channel, self.data_dir)
         existing = [p for p in self.context.pages if not p.is_closed()]
         wa_pages = [p for p in existing if _is_wa_url(p.url)]
         if wa_pages:
