@@ -3404,21 +3404,22 @@ def _call_gemini_polaroid_vision(
 
     prompt = (
         f"You are an expert Polaroid photo editor framing {len(slot_images)} photos for {variant.upper()} prints.\n"
-        "For EACH [Slot i], carefully inspect all faces/people/animals/pets/characters, subject framing, illustrative/poster/cartoon/anime designs, nature scenes, messaging app chats, and any screenshot/border chrome:\n"
+        "For EACH [Slot i], carefully inspect all faces/people/animals/pets/characters, photo collages/grids, subject framing, illustrative/poster/cartoon/anime designs, nature scenes, messaging app chats, and any screenshot/border chrome:\n"
         "1. faces: integer count of visible human, anime, cartoon, or animal/pet faces (0 if none).\n"
         "2. box: [ymin, xmin, ymax, xmax] on a 0..1000 scale enclosing ALL visible faces/heads (humans, anime/cartoon characters, animals/pets — eyes + forehead + hair/ears) "
         "or the main hero subject (animals, pets, nature landmark, artwork) if no face is visible.\n"
         "3. photo_box: [ymin, xmin, ymax, xmax] (0..1000) ONLY if this image is a mobile gallery / browser / social-media screenshot "
         "(e.g. phone status bar, back arrow, Share/Edit/Bin buttons, Android nav bar, Facebook/Instagram UI, or thick black/white letterbox bars) "
         "wrapping an inner photo — return the tight box of the INNER PHOTO ONLY excluding all UI bars and borders; otherwise null. "
-        "IMPORTANT: Always return photo_box=null for WhatsApp chats or ANY messaging app chat screenshots (Instagram DM, Telegram, Snapchat, iMessage, Messenger, SMS, etc.) so the entire chat conversation is shown fully without cropping.\n"
-        "4. is_text_design: true if the image is a WhatsApp chat or ANY messaging app chat screenshot (Instagram DM, Telegram, Snapchat, iMessage, Messenger, SMS, etc.), "
+        "IMPORTANT: Always return photo_box=null for photo collages/grids (so every panel of the collage is kept intact) AND for WhatsApp chats or ANY messaging app chat screenshots (Instagram DM, Telegram, Snapchat, iMessage, Messenger, SMS, etc.) so the entire chat conversation is shown fully without cropping.\n"
+        "4. is_collage: true if the image is ANY multi-photo collage, photo grid (e.g. 2x2, 2x1, 1x2, 3x2, 3x3), split-screen, side-by-side, photo strip, or multi-panel composite containing 2 or more separate photos (with or without borders or text) — ALL panels must be shown completely inside the frame without cropping any side; false for a single continuous photo.\n"
+        "5. is_text_design: true if the image is a WhatsApp chat or ANY messaging app chat screenshot (Instagram DM, Telegram, Snapchat, iMessage, Messenger, SMS, etc.), "
         "OR a quote, typography, vision-board, poster design, illustrative/graphic design, card design, infographic, certificate, comic panel, or collage with text/frames where FILL cropping would cut words, chat bubbles, or design edges; "
         "false for normal camera photos/portraits/scenery (and false for phone gallery UI chrome when photo_box is set).\n"
-        "5. keep_full: true if is_text_design=true (including all WhatsApp/messaging app chat screenshots), OR if the image is an illustrative design, poster design, cartoon/anime artwork, "
+        "6. keep_full: true if is_collage=true OR is_text_design=true (including all WhatsApp/messaging app chat screenshots), OR if the image is an illustrative design, poster design, cartoon/anime artwork, "
         "animal/pet photo, or wide nature scene where cropping to FILL would slice off any face, head, ears, subject, or critical top/bottom/edge content; "
         "false for normal portraits/couples/selfies (and false when photo_box is set so we zoom past screenshot borders).\n\n"
-        'Return ONLY compact valid JSON matching the schema: {"slots": [{"i": 0, "faces": 2, "is_text_design": false, "photo_box": null, "box": [80, 260, 420, 680], "keep_full": false}]}'
+        'Return ONLY compact valid JSON matching the schema: {"slots": [{"i": 0, "faces": 2, "is_collage": false, "is_text_design": false, "photo_box": null, "box": [80, 260, 420, 680], "keep_full": false}]}'
     )
 
     parts: list[dict[str, Any]] = [{"text": prompt}]
@@ -4036,6 +4037,7 @@ def route_polaroid_analyze():
                 faces_n = max(0, int(g.get("faces") or 0))
                 # Never blindly rotate photos upside down or sideways; keep EXIF/layout orientation (rot=0)
                 rot_val = 0
+                is_collage = bool(g.get("is_collage"))
                 is_text_design = bool(g.get("is_text_design"))
                 raw_box = g.get("box")
                 sbox = None
@@ -4049,10 +4051,11 @@ def route_polaroid_analyze():
                     py0, px0, py1, px1 = [max(0.0, min(1.0, float(v) / 1000.0)) for v in raw_pbox]
                     if (px1 - px0) >= 0.28 and (py1 - py0) >= 0.28 and (px0 > 0.03 or py0 > 0.03 or px1 < 0.97 or py1 < 0.97):
                         pbox = (px0, py0, px1, py1)
-                cbox_final = pbox or slot_cbxs.get(idx)
-                if pbox is not None:
+                cbox_final = None if is_collage else (pbox or slot_cbxs.get(idx))
+                if pbox is not None and not is_collage:
                     is_text_design = False
-                want_fit = (not cbox_final) and (is_text_design or bool(g.get("keep_full")) or str(g.get("mode") or "").lower() == "fit")
+                force_full_fit = (is_collage or is_text_design) and (cbox_final is None)
+                want_fit = force_full_fit or ((not cbox_final) and (bool(g.get("keep_full")) or str(g.get("mode") or "").lower() == "fit"))
                 results[pos] = _compute_framing_from_upright(
                     idx=idx,
                     orig_w=ow,
@@ -4068,7 +4071,7 @@ def route_polaroid_analyze():
                     box_is_face=faces_n > 0,
                     prefer_mode="fit" if want_fit else "fill",
                     source_tag=f"Gemini ({ai_model_used})",
-                    force_fit=is_text_design and (cbox_final is None),
+                    force_fit=force_full_fit,
                     content_box=cbox_final,
                 )
                 with ai_placed_lock:
