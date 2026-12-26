@@ -139,7 +139,7 @@ def _connect_ticket_db() -> sqlite3.Connection:
 
 
 def init_ticket_db() -> None:
-    """Create C:\flipkartTickets\flipkart_tickets.db schema if not present."""
+    """Create C:\\flipkartTickets\\flipkart_tickets.db schema if not present."""
     with _db_lock:
         with _connect_ticket_db() as conn:
             conn.execute(
@@ -238,7 +238,7 @@ def _save_ticket_batch_to_db(
     details_map: dict[str, dict],
     description: str,
 ) -> None:
-    """Persist all order IDs in a raised batch along with their ticket number into C:\flipkartTickets\flipkart_tickets.db."""
+    """Persist all order IDs in a raised batch along with their ticket number into C:\\flipkartTickets\\flipkart_tickets.db."""
     try:
         init_ticket_db()
         raised_at = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -342,10 +342,9 @@ def search_ticket_db(query: str = "", limit: int = 50) -> dict:
 # ── Browser helpers (only called on the worker thread) ──────────────
 
 
-
 class PersistentBrowser:
 
-    def __init__(self, data_dir: Path = BROWSER_DATA_DIR , extra_args =()):
+    def __init__(self, data_dir: Path = BROWSER_DATA_DIR, extra_args=()):
         self.data_dir = Path(data_dir)
         self.extra_args = list(extra_args)
         self.pw = None
@@ -362,9 +361,7 @@ class PersistentBrowser:
 
         from playwright.sync_api import sync_playwright
 
-
         self.data_dir.mkdir(parents=True, exist_ok=True)
-
 
         self.pw = sync_playwright().start()
         last_exc = None
@@ -397,7 +394,7 @@ class PersistentBrowser:
         return pages[0] if pages else self.context.new_page()
 
     def new_page(self):
-        self.page()  
+        self.page()
         return self.context.new_page()
 
     def close(self):
@@ -425,6 +422,17 @@ def _ticket_ids(page) -> set[str]:
         return set(_TICKET_ID_RE.findall(page.inner_text("body")))
     except Exception:
         return set()
+
+
+def _poll_new_ticket_id(page, known_ids: set[str], timeout: float = 10.0) -> str:
+    """Poll the page body until a new IN... ticket ID appears."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        new_ids = _ticket_ids(page) - known_ids
+        if new_ids:
+            return sorted(new_ids)[-1]
+        time.sleep(0.5)
+    return ""
 
 
 def _open_ticket_page(page, q, task_id) -> bool:
@@ -468,6 +476,7 @@ def _ticket_form(page):
         return form
     except Exception:
         return page
+
 
 def _find_field(scope, label: str, tags: tuple[str, ...]):
     """First input-like element that follows the given form label, or None."""
@@ -518,7 +527,7 @@ def _fill_field(scope, label: str, tags: tuple[str, ...], value: str,
 
 def _click_blank(form):
     """Click an empty spot of the form (its title) so Flipkart validates the
-    fields and enables Proceed â€“ same as the user clicking on blank space."""
+    fields and enables Proceed - same as the user clicking on blank space."""
     title = form.locator(
         "xpath=.//*[text()[normalize-space()='Fill Details']]").first
     try:
@@ -543,6 +552,8 @@ def _wait_enabled(form, btn, timeout: float) -> bool:
         if _is_enabled(btn):
             return True
     return False
+
+
 def _visible_error_text(page) -> str:
     loc = page.locator("[class*='error' i]:visible, [role='alert']:visible")
     try:
@@ -572,7 +583,11 @@ def _build_batch_payload(batch: list[str]) -> tuple[str, str]:
     return order_ids_str, desc_str
 
 
-def _raise_one(page, order_ids: list[str] | str) -> tuple[bool, str, str]:
+def _raise_one(
+    page,
+    order_ids: list[str] | str,
+    seen_ticket_ids: set[str] | None = None,
+) -> tuple[bool, str, str]:
     """Raise one ticket for a batch of up to 5 order IDs. Returns (ok, ticket_id, error)."""
     batch = [order_ids] if isinstance(order_ids, str) else list(order_ids)
     order_ids_str, desc_str = _build_batch_payload(batch)
@@ -586,6 +601,9 @@ def _raise_one(page, order_ids: list[str] | str) -> tuple[bool, str, str]:
         btn.wait_for(state="visible", timeout=20000)
 
     before = _ticket_ids(page)
+    if seen_ticket_ids:
+        before |= seen_ticket_ids
+
     btn.scroll_into_view_if_needed()
     btn.click()
 
@@ -609,34 +627,66 @@ def _raise_one(page, order_ids: list[str] | str) -> tuple[bool, str, str]:
     # Proceed stays disabled until the form is validated by clicking blank space
     if not _wait_enabled(form, proceed, 8):
         # Some validators only react to real keystrokes – type both fields again
-        _fill_field(form, "Description", desc_tags, desc_str,
-                    type_keys=True)
+        _fill_field(form, "Description", desc_tags, desc_str, type_keys=True)
         _fill_field(form, "Order ID", oid_tags, order_ids_str, type_keys=True)
         if not _wait_enabled(form, proceed, 12):
             err = _visible_error_text(page) or "Proceed button stayed disabled"
             _close_form(page)
             return False, "", err
-  
-    proceed.click()
 
+    # Primary capture: sniff the create-ticket network response for an IN... ID
+    captured_ids: list[str] = []
+
+    def _on_response(resp):
+        try:
+            if resp.request.method not in ("POST", "PUT"):
+                return
+            if resp.status < 200 or resp.status >= 300:
+                return
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "json" not in ctype and "text" not in ctype:
+                return
+            body = resp.text()
+            for tid in _TICKET_ID_RE.findall(body):
+                if tid not in before and tid not in captured_ids:
+                    captured_ids.append(tid)
+        except Exception:
+            pass
+
+    page.on("response", _on_response)
     try:
-        proceed.wait_for(state="hidden", timeout=30000)
-    except Exception:
-        err = _visible_error_text(page) or "Form was not submitted after Proceed"
-        _close_form(page)
-        return False, "", err
+        proceed.click()
+        try:
+            proceed.wait_for(state="hidden", timeout=30000)
+        except Exception:
+            err = _visible_error_text(page) or "Form was not submitted after Proceed"
+            _close_form(page)
+            return False, "", err
 
-    # Pick up the new ticket number (shown in the tickets list) if possible
-    time.sleep(2)
-    new_ids = _ticket_ids(page) - before
-    if not new_ids:
+        if not captured_ids:
+            time.sleep(1.0)
+    finally:
+        page.remove_listener("response", _on_response)
+
+    ticket_id = captured_ids[-1] if captured_ids else ""
+
+    # Fallback 1: poll the current page DOM (catches toast or auto-refreshed list)
+    if not ticket_id:
+        ticket_id = _poll_new_ticket_id(page, before, timeout=6.0)
+
+    # Fallback 2: reload and poll until the async ticket list finishes rendering
+    if not ticket_id:
         try:
             page.reload(wait_until="domcontentloaded", timeout=30000)
             _raise_ticket_btn(page).wait_for(state="visible", timeout=20000)
-            new_ids = _ticket_ids(page) - before
+            ticket_id = _poll_new_ticket_id(page, before, timeout=10.0)
         except Exception:
             pass
-    return True, (sorted(new_ids)[-1] if new_ids else ""), ""
+
+    if ticket_id and seen_ticket_ids is not None:
+        seen_ticket_ids.add(ticket_id)
+
+    return True, ticket_id, ""
 
 
 # ── Task runner (worker thread) ────────────────────────────────────
@@ -686,6 +736,8 @@ def _run_tickets(browser: PersistentBrowser, ship: Path, task_id: str):
     tickets_raised = tickets_failed = 0
     batches = [pending[i:i + TICKET_BATCH_SIZE] for i in range(0, len(pending), TICKET_BATCH_SIZE)]
     total_tickets = len(batches)
+    seen_ticket_ids: set[str] = set()
+
     for bi, batch in enumerate(batches):
         if _is_stopped(task_id):
             break
@@ -693,7 +745,7 @@ def _run_tickets(browser: PersistentBrowser, ship: Path, task_id: str):
         _emit(q, stage="raise", pct=5 + int(bi / total_tickets * 93), done=False,
               detail=f"Raising ticket {bi + 1}/{total_tickets} ({len(batch)} orders): {batch_label}")
         try:
-            ok, ticket_id, err = _raise_one(page, batch)
+            ok, ticket_id, err = _raise_one(page, batch, seen_ticket_ids=seen_ticket_ids)
         except Exception as exc:
             ok, ticket_id, err = False, "", str(exc).splitlines()[0][:200]
             try:
@@ -860,7 +912,7 @@ def ft_stop(task_id: str):
 
 @flipkart_ticket_bp.route("/flipkart-ticket/search", methods=["GET", "POST"])
 def ft_search():
-    """Search C:\flipkartTickets\flipkart_tickets.db by Order ID, Ticket ID, or Buyer Name."""
+    """Search C:\\flipkartTickets\\flipkart_tickets.db by Order ID, Ticket ID, or Buyer Name."""
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
         query = (data.get("query") or data.get("order_id") or "").strip()
